@@ -1,4 +1,7 @@
-use crate::{common::*, schedule::Call};
+use crate::{
+    common::*,
+    schedule::{Call, weekly::Reset},
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -33,6 +36,12 @@ struct Rpc {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
+
+enum ModelCall {
+    Scheduled(Call),
+    WeeklyWake(Reset),
+}
+
 enum Failure {
     Login,
     Remote,
@@ -146,22 +155,32 @@ impl Rpc {
         }
         Ok(best.map(|(_, id)| id))
     }
-    fn scheduled(&mut self, call: &Call, cwd: &std::path::Path) -> Result<Value, Failure> {
+    fn model_call(&mut self, call: &ModelCall, cwd: &std::path::Path) -> Result<Value, Failure> {
         self.send(json!({"id":2,"method":"account/read","params":{"refreshToken":false}}))?;
         if self.response(2)?["account"]["type"] != "chatgpt" {
             return Err(Failure::Login);
         }
         self.send(json!({"id":5,"method":"account/rateLimits/read","params":{}}))?;
-        if windows(&self.response(5)?).iter().any(exhausted) {
+        let limits = windows(&self.response(5)?);
+        if limits.iter().any(exhausted) {
             return Ok(empty("scheduled", "limited"));
         }
-        let model = if call.model.is_empty() {
+        if let ModelCall::WeeklyWake(reset) = call
+            && !reset.still_empty(&limits)
+        {
+            return Ok(empty("scheduled", "changed"));
+        }
+        let requested = match call {
+            ModelCall::Scheduled(call) => &call.model,
+            ModelCall::WeeklyWake(_) => "",
+        };
+        let model = if requested.is_empty() {
             let Some(id) = self.latest_luna()? else {
                 return Ok(empty("scheduled", "no_model"));
             };
             id
         } else {
-            call.model.clone()
+            requested.to_owned()
         };
         self.send(json!({"id":3,"method":"thread/start","params":{
             "model":model, "modelProvider":"openai", "cwd":cwd, "ephemeral":true,
@@ -177,7 +196,11 @@ impl Rpc {
             return Err(Failure::Remote);
         }
         let thread = started["thread"]["id"].as_str().ok_or(Failure::Protocol)?;
-        if let Some(status) = call.skipped() {
+        let skipped = match call {
+            ModelCall::Scheduled(call) => call.skipped(),
+            ModelCall::WeeklyWake(reset) => reset.skipped(),
+        };
+        if let Some(status) = skipped {
             return Ok(empty("scheduled", status));
         }
         let sent_at = now().ceil() as i64;
@@ -239,6 +262,12 @@ pub fn read(paths: &Paths, cancel: &AtomicBool, timeout: Duration) -> Value {
     run(paths, cancel, timeout, None)
 }
 pub fn scheduled(paths: &Paths, cancel: &AtomicBool, call: Call) -> Value {
+    send_model_call(paths, cancel, ModelCall::Scheduled(call))
+}
+pub fn weekly_wake(paths: &Paths, cancel: &AtomicBool, reset: Reset) -> Value {
+    send_model_call(paths, cancel, ModelCall::WeeklyWake(reset))
+}
+fn send_model_call(paths: &Paths, cancel: &AtomicBool, call: ModelCall) -> Value {
     let Ok(workspace) = tempfile::tempdir() else {
         return empty("scheduled", "error");
     };
@@ -253,7 +282,7 @@ fn run(
     paths: &Paths,
     cancel: &AtomicBool,
     timeout: Duration,
-    scheduled: Option<(Call, tempfile::TempDir)>,
+    model_call: Option<(ModelCall, tempfile::TempDir)>,
 ) -> Value {
     let Some(mut cmd) = crate::cli::command(paths, "codex") else {
         return empty("app-server", "missing");
@@ -261,7 +290,7 @@ fn run(
     if let Some(profile) = paths.configured("CODEX_HOME") {
         cmd.env("CODEX_HOME", profile);
     }
-    if let Some((_, workspace)) = &scheduled {
+    if let Some((_, workspace)) = &model_call {
         cmd.current_dir(workspace.path())
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY");
@@ -272,8 +301,8 @@ fn run(
             input,
             output: BufReader::new(output),
         };
-        match rpc.initialize().and_then(|()| match scheduled {
-            Some((call, workspace)) => rpc.scheduled(&call, workspace.path()),
+        match rpc.initialize().and_then(|()| match model_call {
+            Some((call, workspace)) => rpc.model_call(&call, workspace.path()),
             None => rpc.usage(),
         }) {
             Ok(value) => value,

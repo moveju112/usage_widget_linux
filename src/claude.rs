@@ -93,7 +93,51 @@ fn local(data: &Value, at: f64) -> Option<Value> {
         return None;
     }
     let values = windows(&entry["utilization"], "utilization");
-    (!values.is_empty()).then(|| snapshot("CLI 캐시", values, Some(received), "ok"))
+    if values.is_empty() {
+        return None;
+    }
+    let mut sample = snapshot("CLI 캐시", values, Some(received), "ok");
+    let models = models(&entry["utilization"], received);
+    if !models.is_empty() {
+        sample["models"] = models.into();
+    }
+    Some(sample)
+}
+// Model-only weekly limits (e.g. Fable) sit beside the shared windows; only the CLI cache reports them.
+fn models(data: &Value, received: f64) -> Vec<Value> {
+    let mut rows: Vec<Value> = Vec::new();
+    for (index, item) in data["limits"].as_array().into_iter().flatten().enumerate() {
+        if item["kind"] != "weekly_scoped" || !item["scope"]["surface"].is_null() {
+            continue;
+        }
+        let Some(name) = item["scope"]["model"]["display_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.chars().count() <= 32)
+        else {
+            continue;
+        };
+        if rows.iter().any(|row| row["name"] == name) {
+            continue;
+        }
+        let Some(mut row) = window(&json!(10080), &item["percent"], &item["resets_at"]) else {
+            continue;
+        };
+        row["name"] = name.into();
+        row["received"] = json!(received);
+        if let Some(share) = data["weekly_scoped_shares"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["limit_index"].as_u64() == Some(index as u64))
+            .and_then(|s| s["allowance_percent_of_weekly"].as_f64())
+            .filter(|v| *v > 0.0 && *v < 100.0)
+        {
+            row["share"] = json!(share);
+        }
+        rows.push(row);
+    }
+    rows
 }
 fn from_hook(data: &Value, profile: &str, at: f64) -> Option<Value> {
     if data["profile"].as_str()? != profile {
@@ -126,9 +170,17 @@ fn from_hook(data: &Value, profile: &str, at: f64) -> Option<Value> {
     Some(sample)
 }
 // Inputs first in the list win ties. Every window keeps its own observation time.
+// Model limits come whole from the newest source that has them.
 fn merge_windows<'a>(sources: impl IntoIterator<Item = &'a Value>) -> Option<Value> {
     let mut selected = std::collections::BTreeMap::new();
+    let mut models: Option<(f64, &Value)> = None;
     for source in sources {
+        if let Some(at) = source["received"].as_f64()
+            && source["models"].as_array().is_some_and(|m| !m.is_empty())
+            && models.is_none_or(|(previous, _)| at > previous)
+        {
+            models = Some((at, &source["models"]));
+        }
         for w in source["windows"].as_array().into_iter().flatten() {
             let Some(minutes @ (300 | 10080)) = w["minutes"].as_u64() else {
                 continue;
@@ -154,12 +206,16 @@ fn merge_windows<'a>(sources: impl IntoIterator<Item = &'a Value>) -> Option<Val
         }
     }
     let &(at, source, _) = selected.values().max_by(|a, b| a.0.total_cmp(&b.0))?;
-    Some(snapshot(
+    let mut merged = snapshot(
         source,
         selected.into_values().map(|(_, _, row)| row).collect(),
         Some(at),
         "ok",
-    ))
+    );
+    if let Some((_, rows)) = models {
+        merged["models"] = rows.clone();
+    }
+    Some(merged)
 }
 
 pub(crate) type Signature = (u64, u64, i64, i64, u64);

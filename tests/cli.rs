@@ -140,6 +140,23 @@ fn source_privacy_and_account_switch() {
     assert_eq!(cached["windows"][0]["resets"].as_f64(), Some(1893542400.));
     assert_eq!(cached["received"].as_f64(), Some(fetched as f64));
     assert_eq!(cached, u.state()["claude"]);
+    assert!(cached.get("models").is_none());
+    let scoped = |name: &str, surface: Value| json!({"kind":"weekly_scoped","percent":49,"resets_at":"2030-01-02T00:00:00Z","scope":{"model":{"id":null,"display_name":name},"surface":surface}});
+    data["cachedUsageUtilization"]["utilization"]["limits"] = json!([
+        {"kind":"weekly_all","percent":12,"scope":null},
+        scoped("Fable", Value::Null),
+        scoped("Surface", json!("claude_code")),
+        scoped(" ", Value::Null),
+        scoped("Fable", Value::Null),
+    ]);
+    data["cachedUsageUtilization"]["utilization"]["weekly_scoped_shares"] =
+        json!([{"limit_index":1,"used_percent_of_weekly":25,"allowance_percent_of_weekly":50}]);
+    fs::write(&profile, data.to_string()).unwrap();
+    let models = u.state()["claude"]["models"].clone();
+    assert_eq!(
+        models,
+        json!([{"minutes":10080,"percent":49,"resets":1893542400.0,"name":"Fable","received":fetched as f64,"share":50.0}])
+    );
     data["oauthAccount"]["accountUuid"] = "another".into();
     fs::write(&profile, data.to_string()).unwrap();
     assert_eq!(u.state()["claude"]["status"], "waiting");
@@ -516,21 +533,25 @@ while IFS= read -r message; do
             case "$message" in *'"id":5'*) id=5 ;; esac
             used=5
             if test "$SCENARIO" = limited; then used=100; fi
-            echo "{\"id\":$id,\"result\":{\"rateLimits\":{\"secondary\":{\"usedPercent\":$used,\"windowDurationMins\":10080,\"resetsAt\":2200000000}}}}" ;;
+            reset=2200000000
+            case "$SCENARIO" in weekly_*) read -r used reset < "$HOME/weekly-usage" || exit 2 ;; esac
+            if test "$SCENARIO" = weekly_changed && test "$id" = 5; then used=8; fi
+            echo "{\"id\":$id,\"result\":{\"rateLimits\":{\"secondary\":{\"usedPercent\":$used,\"windowDurationMins\":10080,\"resetsAt\":$reset}}}}" ;;
         *'"method":"model/list"'*)
-            if test "$SCENARIO" = no_model; then echo '{"id":6,"result":{"data":[]}}'
-            elif test "$SCENARIO" != series; then exit 3
-            else
-                case "$message" in
-                    *'"cursor":"page2"'*) echo '{"id":6,"result":{"data":[{"model":"gpt-5.10-luna"},{"model":"gpt-9-luna","hidden":true}]}}' ;;
-                    *) echo '{"id":6,"result":{"data":[{"model":"gpt-5.9-luna"},{"model":"gpt-10-sol"}],"nextCursor":"page2"}}' ;;
-                esac
-            fi ;;
+            case "$SCENARIO" in
+                no_model) echo '{"id":6,"result":{"data":[]}}' ;;
+                series|weekly_*)
+                    case "$message" in
+                        *'"cursor":"page2"'*) echo '{"id":6,"result":{"data":[{"model":"gpt-5.10-luna"},{"model":"gpt-9-luna","hidden":true}]}}' ;;
+                        *) echo '{"id":6,"result":{"data":[{"model":"gpt-5.9-luna"},{"model":"gpt-10-sol"}],"nextCursor":"page2"}}' ;;
+                    esac ;;
+                *) exit 3 ;;
+            esac ;;
         *'"method":"thread/start"'*)
             case "$message" in *'"ephemeral":true'*) ;; *) exit 2 ;; esac
             case "$message" in *'"sandbox":"read-only"'*) ;; *) exit 2 ;; esac
             model=chosen-model
-            if test "$SCENARIO" = series; then model=gpt-5.10-luna; fi
+            case "$SCENARIO" in series|weekly_*) model=gpt-5.10-luna ;; esac
             case "$message" in *"\"model\":\"$model\""*) ;; *) exit 2 ;; esac
             if test "$SCENARIO" = changed; then
                 echo '{"enabled":false}' > "$HOME/.config/ai-usage-tray/schedule.json"
@@ -540,7 +561,7 @@ while IFS= read -r message; do
             echo sent >> "$HOME/attempts"
             echo '{"id":4,"result":{"turn":{"id":"turn"}}}'
             status=completed
-            if test "$SCENARIO" = failure; then status=failed; fi
+            case "$SCENARIO" in failure|weekly_failure) status=failed ;; esac
             echo "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread\",\"turn\":{\"id\":\"turn\",\"status\":\"$status\"}}}" ;;
     esac
 done
@@ -670,6 +691,108 @@ fn json_record_status(path: &Path) -> Option<String> {
     serde_json::from_slice::<Value>(&fs::read(path).ok()?).ok()?["status"]
         .as_str()
         .map(str::to_owned)
+}
+
+#[test]
+fn codex_weekly_wake_claim_survives_concurrency_failure_and_restart() {
+    for (scenario, expected_turns) in [
+        ("weekly_success", 1),
+        ("weekly_failure", 1),
+        ("weekly_changed", 0),
+        ("weekly_disabled", 0),
+    ] {
+        let u = User::new();
+        u.fake("codex", SCHEDULE_SERVER);
+        let disabled = scenario == "weekly_disabled";
+        if disabled {
+            u.run("install");
+            u.fake("gsettings", "echo false");
+        }
+        let report = u.path("home/weekly-usage");
+        let record = u.path("home/.local/state/ai-usage-tray/codex-weekly-wake.json");
+        let old_reset = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let next_reset = old_reset + 7 * 24 * 3600;
+        let write_usage = |percent, reset| {
+            // Replace the fixture atomically so simultaneous readers see a complete response.
+            let temp = report.with_extension("tmp");
+            fs::write(&temp, format!("{percent} {reset}\n")).unwrap();
+            fs::rename(temp, &report).unwrap();
+        };
+        let observed = |percent, reset| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                if let Ok(bytes) = fs::read(&record) {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    if value["percent"].as_f64() == Some(percent)
+                        && value["resets"].as_f64() == Some(reset as f64)
+                    {
+                        return value;
+                    }
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let refresh = |child: &mut std::process::Child| {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"refresh\n")
+                .unwrap();
+        };
+        write_usage(0, old_reset);
+        let (mut first, rx) = scheduled_worker(&u, "UTC0", scenario);
+        assert!(observed(0.0, old_reset)["handled"].is_null());
+        write_usage(9, old_reset);
+        refresh(&mut first);
+        observed(9.0, old_reset);
+        write_usage(0, old_reset);
+        refresh(&mut first);
+        assert!(observed(0.0, old_reset)["handled"].is_null());
+
+        write_usage(9, old_reset);
+        refresh(&mut first);
+        observed(9.0, old_reset);
+        write_usage(0, next_reset);
+        let (mut other, rx2) = scheduled_worker(&u, "UTC0", scenario);
+        refresh(&mut first);
+        assert_eq!(observed(0.0, next_reset)["handled"].is_null(), disabled);
+        if !disabled {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                if [&rx, &rx2].into_iter().any(|updates| {
+                    updates
+                        .try_iter()
+                        .any(|state| state["codexWeeklyWakeRunning"] == false)
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        for child in [&mut first, &mut other] {
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+
+        let (mut restarted, rx) = scheduled_worker(&u, "UTC0", scenario);
+        wait_schedule(&rx, "codex", |value| value["status"] == "ok");
+        drop(restarted.stdin.take());
+        assert!(restarted.wait().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(u.path("home/attempts"))
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            expected_turns
+        );
+    }
 }
 #[test]
 fn missed_window_and_unreadable_record_do_not_send() {

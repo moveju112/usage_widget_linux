@@ -17,6 +17,7 @@ export default class Preferences extends ExtensionPreferences {
         window.add(page);
         const handlers = [];
         for (const [key, title, options] of [
+            ['panel-position', '패널 위치', {left: '왼쪽 위', right: '오른쪽 위'}],
             ['panel-style', '표시 방식', panelStyles],
             ['layout', '상세 메뉴 모양', detailStyles],
         ]) {
@@ -53,6 +54,10 @@ export default class Preferences extends ExtensionPreferences {
             schedules.add(row);
             rows.set(service.toLowerCase(), row);
         }
+        const weeklyWake = new Adw.SwitchRow({title: 'Codex 주간 초기화 시 자동 깨우기',
+            subtitle: '7일 사용률이 0%로 돌아오면 모델을 한 번 호출해.'});
+        settings.bind('codex-weekly-wake', weeklyWake, 'active', Gio.SettingsBindFlags.DEFAULT);
+        schedules.add(weeklyWake);
         const updates = new Adw.PreferencesGroup();
         page.add(updates);
         const automatic = new Adw.SwitchRow({title: '자동 업데이트',
@@ -60,7 +65,7 @@ export default class Preferences extends ExtensionPreferences {
         settings.bind('auto-update', automatic, 'active', Gio.SettingsBindFlags.DEFAULT);
         updates.add(automatic);
         const buttons = [['update', '프로그램 업데이트', 'software-update-available-symbolic'],
-            ['restart', '사용량 수집 다시 시작', 'view-refresh-symbolic']];
+            ['reload', '트레이 다시 시작', 'view-refresh-symbolic']];
         for (const [key, title, icon_name] of buttons) {
             const row = new Adw.ActionRow({title, activatable: true, use_markup: false});
             row.add_suffix(new Gtk.Image({icon_name}));
@@ -72,8 +77,8 @@ export default class Preferences extends ExtensionPreferences {
             for (const [key, row] of rows) {
                 const state = actions.get_action_state(key);
                 // A panel loaded before this button existed still exports its other actions.
-                row.subtitle = state?.deepUnpack() ?? (key === 'restart' && actions.has_action('update')
-                    ? '다시 로그인한 뒤 사용할 수 있어.' : '패널 실행 대기');
+                row.subtitle = state?.deepUnpack() ?? (key === 'reload' && actions.has_action('update')
+                    ? '한 번 다시 로그인한 뒤 사용할 수 있어.' : '패널 실행 대기');
                 if (buttons.some(([name]) => name === key))
                     row.sensitive = actions.get_action_enabled(key);
             }

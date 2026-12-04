@@ -18,9 +18,12 @@ export function percent(value) {
 
 export function present(data, now, service) {
     const state = data ?? {status: 'loading', windows: []};
-    const windows = (state.windows ?? []).map(w => ({
+    const mark = w => ({
         ...w, stale: now - (w.received ?? state.received ?? now) >= 1800, expired: w.resets != null && w.resets <= now,
-    }));
+    });
+    const windows = (state.windows ?? []).map(mark);
+    // Model-only limits are shown under their period and never count toward the service status.
+    const models = (state.models ?? []).map(mark).filter(m => !m.expired && typeof m.name === 'string');
     const valid = windows.filter(w => !w.expired);
     const main = valid.find(w => w.minutes === 300) ?? valid.find(w => w.minutes === 10080) ?? valid[0];
     const stale = valid.some(w => w.stale);
@@ -34,7 +37,7 @@ export function present(data, now, service) {
         const qualifier = main.minutes === 300 ? '' : duration(main.minutes) + ' ';
         value = qualifier + percent(main.percent) + (main.stale ? '*' : '');
     }
-    return {name: service, windows, main, value, status, stale, received: state.received,
+    return {name: service, windows, models, main, value, status, stale, received: state.received,
         source: state.source, normal: status === '정상'};
 }
 
@@ -51,6 +54,20 @@ export function reading(view, minutes) {
     const value = w && !w.expired ? w.percent : null;
     const text = value === null ? '—' : percent(value) + (w.stale ? '*' : '');
     return {value, text, stale: w?.stale ?? false, resets: w?.resets, expired: w?.expired ?? false};
+}
+
+export function modelText(model) {
+    return percent(model.percent) + (model.stale ? '*' : '');
+}
+
+export function modelReadings(view, minutes) {
+    return (view.models ?? []).filter(m => m.minutes === minutes);
+}
+
+// The panel flags a model only when it is closer to its own limit than the shared weekly value shows.
+export function aheadModels(view) {
+    const weekly = reading(view, 10080).value;
+    return weekly === null ? [] : modelReadings(view, 10080).filter(m => m.percent > weekly);
 }
 
 export function inlineAmounts(view) {

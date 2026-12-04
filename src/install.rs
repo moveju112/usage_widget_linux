@@ -13,6 +13,7 @@ const MARK: &str = ".ai-usage-tray-install";
 const SCHEMA: &str = "schemas/org.gnome.shell.extensions.ai-usage-tray.gschema.xml";
 const ASSETS: &[(&str, &[u8])] = &[
     ("extension.js", include_bytes!("../extension/extension.js")),
+    ("panel.js", include_bytes!("../extension/panel.js")),
     ("updates.js", include_bytes!("../extension/updates.js")),
     (
         "schedulePrefs.js",
@@ -471,6 +472,39 @@ Gio.Settings.sync();
         "GNOME 확장 설정을 변경할 수 없어.",
     )
 }
+// metadata.json version of the first panel that can load new code without a new login.
+const RELOADABLE: u64 = 25;
+// The version GNOME reports for the running extension, or None when it is not active.
+fn live_version() -> Option<Option<u64>> {
+    let info = Command::new("gnome-extensions")
+        .env("LC_ALL", "C")
+        .args(["info", UUID])
+        .output()
+        .ok()?;
+    let live_info = String::from_utf8_lossy(&info.stdout);
+    if !info.status.success() || !live_info.lines().any(|s| s.trim() == "State: ACTIVE") {
+        return None;
+    }
+    Some(live_info.lines().find_map(|line| {
+        let field = line.trim().strip_prefix("Version: ")?;
+        // GNOME prints either "4" or "0.1.0 (4)".
+        let number = field
+            .rsplit_once(" (")
+            .and_then(|(_, tail)| tail.strip_suffix(')'))
+            .unwrap_or(field);
+        number.parse::<u64>().ok()
+    }))
+}
+pub(crate) fn apply_hint() -> &'static str {
+    hint(live_version().flatten())
+}
+fn hint(live: Option<u64>) -> &'static str {
+    if live.is_some_and(|v| v >= RELOADABLE) {
+        "트레이 설정에서 '트레이 다시 시작'을 누르면 적용돼."
+    } else {
+        "다음 GNOME 로그인부터 적용돼."
+    }
+}
 fn start(dest: &Path) -> io::Result<()> {
     if !dest.is_dir() {
         return Err(io::Error::other("먼저 ai-usage-tray install 을 실행해줘."));
@@ -480,30 +514,17 @@ fn start(dest: &Path) -> io::Result<()> {
             Command::new("gnome-extensions").args(["enable", UUID]),
             "확장을 활성화할 수 없어.",
         )?;
-        let info = Command::new("gnome-extensions")
-            .env("LC_ALL", "C")
-            .args(["info", UUID])
-            .output()?;
-        let live_info = String::from_utf8_lossy(&info.stdout);
-        if !info.status.success() || !live_info.lines().any(|s| s.trim() == "State: ACTIVE") {
+        let Some(live_version) = live_version() else {
             return Err(io::Error::other(
                 "GNOME에서 활성 상태를 확인할 수 없어. gnome-extensions info ai-usage-tray@local 로 확인해줘.",
             ));
-        }
-        let live_version = live_info.lines().find_map(|line| {
-            let field = line.trim().strip_prefix("Version: ")?;
-            // GNOME prints either "4" or "0.1.0 (4)".
-            let number = field
-                .rsplit_once(" (")
-                .and_then(|(_, tail)| tail.strip_suffix(')'))
-                .unwrap_or(field);
-            number.parse::<u64>().ok()
-        });
+        };
         let installed_version =
             json_file(&dest.join("metadata.json")).and_then(|data| data["version"].as_u64());
         if matches!((live_version, installed_version), (Some(a), Some(b)) if a != b) {
             println!(
-                "현재 세션은 이전 AI Usage Tray를 실행 중이야. 새 버전은 다음 GNOME 로그인부터 적용돼."
+                "현재 세션은 이전 AI Usage Tray를 실행 중이야. 새 버전은 {}",
+                hint(live_version)
             );
         } else {
             println!("GNOME 패널에서 AI Usage Tray를 활성화했어.");
@@ -562,6 +583,9 @@ fn uninstall(dest: &Path, mut config: Settings) -> io::Result<()> {
         remove_file(&record)?;
         remove_file(&record.with_extension("lock"))?;
     }
+    let weekly = state.join(crate::schedule::weekly::RECORD);
+    remove_file(&weekly)?;
+    remove_file(&weekly.with_extension("lock"))?;
     let _ = fs::remove_dir(config);
     let _ = fs::remove_dir(state);
     println!("제거 완료");

@@ -2,7 +2,7 @@ import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
-import {inlineAmounts, panelPeriods, percent, periodLabel, reading} from './display.js';
+import {aheadModels, inlineAmounts, modelReadings, modelText, panelPeriods, percent, periodLabel, reading} from './display.js';
 
 const center = Clutter.ActorAlign.CENTER;
 const periodIcons = {300: 'preferences-system-time-symbolic', 10080: 'x-office-calendar-symbolic'};
@@ -40,6 +40,23 @@ function periodTitle(minutes) {
     }));
     row.add_child(label(periodLabel(minutes)));
     return row;
+}
+
+export function modelNote(view, model) {
+    const base = view.windows.find(w => w.minutes === model.minutes && !w.expired);
+    if (model.share != null && base?.resets != null && model.resets != null && Math.abs(base.resets - model.resets) < 60)
+        return periodLabel(model.minutes) + ' 한도의 ' + percent(model.share);
+    return model.resets != null ? localTime(model.resets) + ' 초기화' : '초기화 —';
+}
+
+function modelFlags(view) {
+    const ahead = aheadModels(view);
+    if (!ahead.length) return null;
+    const flags = box(false, 'aut-model-flags');
+    flags.y_align = center;
+    for (const model of ahead)
+        flags.add_child(label(model.name.charAt(0).toUpperCase(), 'aut-model-warn'));
+    return flags;
 }
 
 function staleClock(size) {
@@ -104,12 +121,23 @@ function stackedReadings(view, vertical, thickness) {
         amount.x_align = Clutter.ActorAlign.END;
         layout.attach(new St.Bin({style_class: 'aut-stack-value', child: amount}), 1, row, 1, 1);
         layout.attach(label(stale && value !== null ? '*' : '', 'aut-stack-marker'), 2, row, 1, 1);
+        const flags = minutes === 10080 && modelFlags(view);
+        if (flags) layout.attach(flags, 3, row, 1, 1);
     }
     return grid;
 }
 
 export function panelService(gicon, key, view, mode, vertical, thickness) {
-    if (mode === 'rings') return rings(gicon, key, view, Math.max(16, Math.min(40, thickness - 4)));
+    if (mode === 'rings') {
+        const ring = rings(gicon, key, view, Math.max(16, Math.min(40, thickness - 4)));
+        const flags = modelFlags(view);
+        if (!flags) return ring;
+        const group = box(vertical, 'aut-model-ring');
+        group.y_align = center;
+        group.add_child(ring);
+        group.add_child(flags);
+        return group;
+    }
     const size = Math.min(22, Math.max(14, thickness - 6));
     const group = box(vertical, mode === 'stacked' ? 'aut-service' : 'aut-capsule');
     group.y_align = center;
@@ -135,6 +163,8 @@ export function panelService(gicon, key, view, mode, vertical, thickness) {
         group.add_child(label(amount, 'aut-amount'));
     }
     if (!amounts.length) group.add_child(label('—', 'aut-amount'));
+    const flags = modelFlags(view);
+    if (flags) group.add_child(flags);
     return group;
 }
 
@@ -155,6 +185,8 @@ function cell(view, minutes) {
     const reset = r.expired ? '초기화 지남' : r.resets != null ? localTime(r.resets) + ' 초기화' :
         r.value !== null ? '초기화 —' : view.windows.length ? '한도 미제공' : '—';
     group.add_child(label(reset, 'aut-meta'));
+    for (const model of modelReadings(view, minutes))
+        group.add_child(label(model.name + ' ' + modelText(model), 'aut-meta'));
     return group;
 }
 
@@ -177,8 +209,25 @@ export function usageMeters(views, services, icons, narrow, contentWidth) {
     const columns = narrow ? 3 : 4;
     let row = 0;
     const fullRow = actor => layout.attach(actor, 0, row++, columns, 1);
+    let key;
+    const meterRow = (name, text, value, note, extra) => {
+        layout.attach(label(name, 'aut-meter-period' + extra), 0, row, 1, 1);
+        layout.attach(label(text, 'aut-meter-number' + extra), 1, row, 1, 1);
+        const track = meter(value, key);
+        if (extra) track.add_style_class_name('aut-track-model');
+        layout.attach(track, 2, row, 1, 1);
+        const reset = label(note, 'aut-meta aut-meter-reset');
+        reset.x_expand = false;
+        reset.x_align = Clutter.ActorAlign.END;
+        if (narrow) {
+            row++;
+            fullRow(reset);
+        } else {
+            layout.attach(reset, 3, row++, 1, 1);
+        }
+    };
     for (const [index, view] of views.entries()) {
-        const key = services[index][0];
+        key = services[index][0];
         if (index) fullRow(new St.Widget({style_class: 'aut-rule'}));
         const head = box(narrow, 'aut-meter-head');
         const title = box(false, 'aut-service');
@@ -202,18 +251,9 @@ export function usageMeters(views, services, icons, narrow, contentWidth) {
                     notes.push(periodLabel(minutes) + (expired ? ' 초기화 후 새 값 대기' : ' 한도 미제공'));
                 continue;
             }
-            layout.attach(label(periodLabel(minutes), 'aut-meter-period'), 0, row, 1, 1);
-            layout.attach(label(text, 'aut-meter-number'), 1, row, 1, 1);
-            layout.attach(meter(value, key), 2, row, 1, 1);
-            const reset = label(resets == null ? '초기화 —' : localTime(resets) + ' 초기화', 'aut-meta aut-meter-reset');
-            reset.x_expand = false;
-            reset.x_align = Clutter.ActorAlign.END;
-            if (narrow) {
-                row++;
-                fullRow(reset);
-            } else {
-                layout.attach(reset, 3, row++, 1, 1);
-            }
+            meterRow(periodLabel(minutes), text, value, resets == null ? '초기화 —' : localTime(resets) + ' 초기화', '');
+            for (const model of modelReadings(view, minutes))
+                meterRow('└ ' + model.name, modelText(model), model.percent, modelNote(view, model), ' aut-model');
         }
         if (notes.length) fullRow(label(notes.join(' · '), 'aut-meta aut-meter-note'));
     }

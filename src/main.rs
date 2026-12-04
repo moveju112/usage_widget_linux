@@ -27,7 +27,7 @@ const INTERVAL: Duration = Duration::from_secs(120);
 enum Event {
     Refresh,
     Closed,
-    Schedule(Provider, Value),
+    Schedule(Provider, schedule::Update),
     Codex(Value),
 }
 
@@ -53,15 +53,16 @@ fn serve(paths: Arc<Paths>) -> io::Result<()> {
     });
     let cancel = Arc::new(AtomicBool::new(false));
     let schedulers = Provider::ALL.map(|provider| {
-        let (stop, stopped) = mpsc::channel();
+        let (input, updates) = mpsc::channel();
         let (paths, cancel, output) = (paths.clone(), cancel.clone(), tx.clone());
         let worker = thread::spawn(move || {
-            schedule::watch(provider, paths, cancel, stopped, |value| {
-                let _ = output.send(Event::Schedule(provider, value));
+            schedule::watch(provider, paths, cancel, updates, |update| {
+                let _ = output.send(Event::Schedule(provider, update));
             })
         });
-        (stop, worker)
+        (input, worker)
     });
+    let [_, (codex_schedule, _)] = &schedulers;
     let mut job = None;
     let mut next_query = Instant::now();
     let mut next_local = next_query + Duration::from_secs(2);
@@ -83,13 +84,27 @@ fn serve(paths: Arc<Paths>) -> io::Result<()> {
         let mut changed = false;
         match event {
             Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
-            Ok(Event::Schedule(provider, value)) => {
+            Ok(Event::Schedule(provider, schedule::Update::Schedule(value))) => {
                 changed = state[provider.state_key()] != value;
                 state[provider.state_key()] = value;
+            }
+            Ok(Event::Schedule(_, schedule::Update::WeeklyRunning)) => {
+                state["codexWeeklyWakeRunning"] = true.into();
+                changed = true;
+            }
+            Ok(Event::Schedule(_, schedule::Update::WeeklyFinished(success))) => {
+                state["codexWeeklyWakeRunning"] = false.into();
+                if success {
+                    next_query = Instant::now();
+                }
+                changed = true;
             }
             Ok(Event::Codex(mut value)) => {
                 if let Some(handle) = job.take() {
                     let _ = handle.join();
+                }
+                if value["status"] == "ok" {
+                    let _ = codex_schedule.send(value.clone());
                 }
                 if value["received"].is_null() {
                     value["received"] = state["codex"]["received"].clone();

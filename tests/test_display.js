@@ -1,4 +1,4 @@
-import {inlineAmounts, present, percent, periodLabel, reading} from '../extension/display.js';
+import {aheadModels, inlineAmounts, modelReadings, modelText, present, percent, periodLabel, reading} from '../extension/display.js';
 function equal(actual, expected) {
     if (actual !== expected) throw Error(JSON.stringify({actual, expected}));
 }
@@ -42,3 +42,17 @@ equal(separate.status,'일부 오래된 기록');
 equal(reading(separate,300).text,'0%');
 equal(reading(separate,10080).text,'25%*');
 equal(reading(show([{...win(300,80,now), received: now}]),300).value,null);
+
+const scoped = (p, extra = {}) => ({...win(10080,p), name: 'Fable', ...extra});
+const withModels = (models, weekly = 50) => present({windows: [win(300,26), win(10080,weekly)], models, received: now, status: 'ok'}, now, 'Claude');
+equal(modelReadings(withModels([scoped(49)]),10080).length, 1);
+equal(modelReadings(withModels([scoped(49)]),300).length, 0);
+equal(modelText(modelReadings(withModels([scoped(49, {received: now-1800})]),10080)[0]), '49%*');
+equal(withModels([scoped(49, {received: now-1800})]).status, '정상');
+equal(modelReadings(withModels([scoped(49, {resets: now})]),10080).length, 0);
+equal(aheadModels(withModels([scoped(49)])).length, 0);
+equal(aheadModels(withModels([scoped(50)])).length, 0);
+equal(aheadModels(withModels([scoped(92)], 60))[0].name, 'Fable');
+equal(aheadModels(present({windows: [win(300,26)], models: [scoped(92)], received: now, status: 'ok'}, now, 'Claude')).length, 0);
+equal(withModels(undefined).models.length, 0);
+print('모델별 한도 검증 통과');

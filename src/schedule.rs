@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod weekly;
+
 pub fn config_dir() -> PathBuf {
     env_path("XDG_CONFIG_HOME")
         .unwrap_or_else(|| home().join(".config"))
@@ -219,6 +221,7 @@ fn tick(
     paths: &Paths,
     cancel: &AtomicBool,
     publish: &mut impl FnMut(Value),
+    on_call: impl FnOnce(bool),
 ) -> io::Result<()> {
     let config_file = config_dir().join(provider.config_file());
     let config = read_optional(&config_file)?;
@@ -329,6 +332,7 @@ fn tick(
         Provider::Claude => claude::scheduled(paths, cancel, call),
         Provider::Codex => codex::scheduled(paths, cancel, call),
     };
+    on_call(result["status"] == "ok");
     last["status"] = result["status"].clone();
     if let Some(model) = result.get("selectedModel") {
         last["model"] = model.clone();
@@ -348,29 +352,56 @@ fn tick(
     Ok(())
 }
 
+pub enum Update {
+    Schedule(Value),
+    WeeklyRunning,
+    WeeklyFinished(bool),
+}
+
 pub fn watch(
     provider: Provider,
     paths: Arc<Paths>,
     cancel: Arc<AtomicBool>,
-    stop: mpsc::Receiver<()>,
-    mut publish: impl FnMut(Value),
+    updates: mpsc::Receiver<Value>,
+    mut publish: impl FnMut(Update),
 ) {
     let mut previous = Value::Null;
-    let mut changed = |value: Value| {
-        if value != previous {
-            previous = value.clone();
-            publish(value);
-        }
-    };
+    let mut reset = None;
     loop {
-        if tick(provider, &paths, &cancel, &mut changed).is_err() {
+        let mut changed = |value: Value| {
+            if value != previous {
+                previous = value.clone();
+                publish(Update::Schedule(value));
+            }
+        };
+        let mut scheduled = None;
+        if tick(provider, &paths, &cancel, &mut changed, |success| {
+            scheduled = Some(success);
+        })
+        .is_err()
+        {
             changed(json!({"status":"error"}));
         }
-        if !matches!(
-            stop.recv_timeout(Duration::from_secs(2)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            break;
+        if let Some(reset) = reset.take() {
+            // If a regular call is also due, it wakes the new window by itself.
+            let success = scheduled.unwrap_or_else(|| {
+                publish(Update::WeeklyRunning);
+                codex::weekly_wake(&paths, &cancel, reset)["status"] == "ok"
+            });
+            publish(Update::WeeklyFinished(success));
+        }
+        match updates.recv_timeout(Duration::from_secs(2)) {
+            Ok(snapshot) if !cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                reset = match weekly::observe(&snapshot) {
+                    Ok(reset) => reset,
+                    Err(err) => {
+                        eprintln!("Codex 주간 초기화 기록을 처리할 수 없어: {err}");
+                        None
+                    }
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            _ => break,
         }
     }
 }

@@ -152,7 +152,7 @@ fn report(state: &str, number: &str, as_json: bool) {
         match state {
             "unpublished" => println!("공개된 안정 릴리스가 없어."),
             "available" => println!("v{number} 업데이트 가능"),
-            "installed" => println!("v{number} 설치 완료 · 다음 GNOME 로그인부터 적용"),
+            "installed" => println!("v{number} 설치 완료 · {}", crate::install::apply_hint()),
             _ => println!("v{number} 최신 버전"),
         }
     }

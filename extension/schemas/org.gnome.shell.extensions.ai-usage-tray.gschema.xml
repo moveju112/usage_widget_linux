@@ -1,5 +1,10 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.ai-usage-tray" path="/org/gnome/shell/extensions/ai-usage-tray/">
+    <key name="panel-position" type="s">
+      <choices><choice value="left"/><choice value="right"/></choices>
+      <default>'right'</default>
+      <summary>상단 패널에서 트레이를 표시할 위치</summary>
+    </key>
     <key name="panel-style" type="s">
       <choices><choice value="inline"/><choice value="stacked"/><choice value="rings"/></choices>
       <default>'rings'</default>
@@ -13,6 +18,10 @@
     <key name="auto-update" type="b">
       <default>true</default>
       <summary>새 안정 릴리스를 자동으로 확인하고 설치</summary>
+    </key>
+    <key name="codex-weekly-wake" type="b">
+      <default>true</default>
+      <summary>Codex 7일 한도가 초기화되면 한 번 호출</summary>
     </key>
     <key name="last-update-check" type="x">
       <default>0</default>

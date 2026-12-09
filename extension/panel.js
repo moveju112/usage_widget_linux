@@ -75,7 +75,7 @@ export class Panel {
         refresh.connect('activate', () => this._refresh());
         this._actions.add_action(refresh);
         const reload = Gio.SimpleAction.new_stateful('reload', null, textState('수집 시작 중'));
-        reload.connect('activate', () => this._reload());
+        reload.connect('activate', () => this._restartWorker());
         this._actions.add_action(reload);
         for (const [key] of names) {
             const status = Gio.SimpleAction.new_stateful(key, null, textState('예약 상태 확인 중'));
@@ -141,7 +141,10 @@ export class Panel {
                 if (cancel.is_cancelled()) return;
                 try {
                     const [line] = stream.read_line_finish_utf8(result);
-                    if (line === null) { this._failed(); return; }
+                    if (line === null) {
+                        if (!this._restarting) this._failed();
+                        return;
+                    }
                     this._state = JSON.parse(line);
                     this._render(false);
                     read();
@@ -175,13 +178,15 @@ export class Panel {
         this._input = null;
         this._process = null;
         this._writing = false;
+        this._restarting = false;
+        this._restartRequested = false;
     }
 
     // Closing stdin lets the worker exit cleanly. The new one runs the binary on disk,
     // so an installed update reaches collection and schedules without logging out.
     _refresh() {
         if (!this._input) { this._start(); return; }
-        if (this._writing) return;
+        if (this._writing || this._restarting) return;
         this._writing = true;
         const cancel = this._cancel;
         this._input.write_all_async(new TextEncoder().encode('refresh\n'), GLib.PRIORITY_DEFAULT,
@@ -189,6 +194,27 @@ export class Panel {
                 if (cancel.is_cancelled()) return;
                 this._writing = false;
                 try { stream.write_all_finish(result); } catch (_) { this._failed(); }
+                if (this._restartRequested) this._restartWorker();
+            });
+    }
+
+    _restartWorker() {
+        if (this._restarting) return;
+        if (!this._input || !this._state.gracefulRestart) { this._reload(); return; }
+        if (this._writing) { this._restartRequested = true; return; }
+        this._restartRequested = false;
+        this._restarting = true;
+        this._actions.lookup_action('reload').set_enabled(false);
+        const cancel = this._cancel;
+        this._input.write_all_async(new TextEncoder().encode('restart\n'), GLib.PRIORITY_DEFAULT,
+            cancel, (stream, result) => {
+                if (cancel.is_cancelled()) return;
+                try { stream.write_all_finish(result); } catch (_) { this._failed(); return; }
+                this._process.wait_async(cancel, (process, res) => {
+                    if (cancel.is_cancelled()) return;
+                    try { process.wait_finish(res); } catch (_) { this._failed(); return; }
+                    this._reload();
+                });
             });
     }
 
@@ -205,6 +231,7 @@ export class Panel {
     }
 
     reloadFailed(error) {
+        if (this._restarting) { this._stopWorker(); this._start(); }
         this._actions?.lookup_action('reload').set_state(textState('새 코드를 불러오지 못했어 · ' + error.message));
     }
 
@@ -290,7 +317,7 @@ export class Panel {
         this._actions.lookup_action('refresh').set_state(textState(this._notice.text));
         // An interrupted scheduled call is never replayed, so reloading waits for it to finish.
         const restart = this._actions.lookup_action('reload');
-        restart.set_enabled(!calling);
+        restart.set_enabled(!calling && !this._restarting);
         const outdated = Boolean(this._installed && this._process && this._state.version !== this._installed);
         const callLabel = weeklyWakeRunning ? 'Codex 주간 초기화 호출 중' : '예약 호출 중';
         restart.set_state(textState(calling ? callLabel + ' · 끝나면 ' + (outdated ? '새 버전으로 다시 시작해.' : '다시 시작할 수 있어.')
@@ -299,7 +326,7 @@ export class Panel {
         // A panel and worker older than the files on disk are replaced once per check, after any call in flight.
         if (outdated && !calling) {
             this._installed = null;
-            this._reload();
+            this._restartWorker();
         }
     }
 

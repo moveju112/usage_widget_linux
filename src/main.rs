@@ -7,10 +7,8 @@ mod common;
 #[cfg(target_os = "linux")]
 mod install;
 mod monitor;
-#[cfg(target_os = "linux")]
 mod relay;
 mod schedule;
-#[cfg(target_os = "linux")]
 mod update;
 #[cfg(windows)]
 mod windows;
@@ -36,8 +34,13 @@ fn serve(paths: Paths) -> io::Result<()> {
     let input = tx.clone();
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
-            if line.trim() == "refresh" && input.send(Event::Refresh).is_err() {
-                return;
+            match line.trim() {
+                "refresh" if input.send(Event::Refresh).is_err() => return,
+                "restart" => {
+                    let _ = input.send(Event::Restart(None));
+                    return;
+                }
+                _ => (),
             }
         }
         let _ = input.send(Event::Closed);
@@ -51,17 +54,13 @@ fn run() -> io::Result<()> {
     match action.as_str() {
         #[cfg(windows)]
         "" | "start" => windows::run(paths),
-        #[cfg(target_os = "linux")]
         "sender-install" => relay::install(&paths, &env::args_os().skip(2).collect::<Vec<_>>()),
-        #[cfg(target_os = "linux")]
         "sender-uninstall" => relay::uninstall(),
-        #[cfg(target_os = "linux")]
         "sender-flush" => relay::flush(),
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
+        "sender-worker" => relay::worker(),
         "receiver-key" => relay::receiver_key(),
-        #[cfg(target_os = "linux")]
         "receive" => relay::receive(&paths, &env::args().nth(2).unwrap_or_default()),
-        #[cfg(target_os = "linux")]
         "sender" => capture(&env::args().nth(2).unwrap_or_default(), |raw, at| {
             relay::enqueue(&paths, raw, at)
         }),
@@ -78,6 +77,10 @@ fn run() -> io::Result<()> {
         "check-update" | "update" => {
             update::run(&action, env::args().nth(2).as_deref() == Some("--json"))
         }
+        #[cfg(windows)]
+        "check-update" | "update" => {
+            windows::updates::command(&action, env::args().nth(2).as_deref() == Some("--json"))
+        }
         #[cfg(target_os = "linux")]
         "apply-update" => install::apply_update(&env::args().nth(2).unwrap_or_default()),
         #[cfg(target_os = "linux")]
@@ -88,7 +91,7 @@ fn run() -> io::Result<()> {
         )),
         #[cfg(windows)]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray-windows.exe [start | once | serve | capture | forward | --version]",
+            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | --version]",
         )),
     }
 }

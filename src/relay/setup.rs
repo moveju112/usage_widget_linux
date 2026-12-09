@@ -51,22 +51,6 @@ fn managed(path: &Path) -> io::Result<()> {
         _ => Ok(()),
     }
 }
-fn public_key(text: &str) -> io::Result<String> {
-    let mut fields = text.split_whitespace();
-    if fields.next() != Some("ssh-ed25519") {
-        return Err(io::Error::other("VM별 전용 Ed25519 공개키가 필요해."));
-    }
-    let key = fields
-        .next()
-        .filter(|s| {
-            s.len() == 68
-                && s.starts_with("AAAAC3NzaC1lZDI1NTE5AAAAI")
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"+/".contains(&c))
-        })
-        .ok_or_else(invalid)?;
-    Ok(format!("ssh-ed25519 {key}"))
-}
 fn ensure_owned(dir: &Path) -> io::Result<()> {
     if dir.is_symlink() || fs::read(dir.join(MARK)).ok().as_deref() != Some(NAME.as_bytes()) {
         return Err(io::Error::other("송신기 설치 경로에 다른 파일이 있어."));
@@ -75,30 +59,7 @@ fn ensure_owned(dir: &Path) -> io::Result<()> {
 }
 
 pub fn install(paths: &Paths, args: &[OsString]) -> io::Result<()> {
-    let [host, key] = args else {
-        return Err(io::Error::other(
-            "사용법: sender-install SSH_HOST ED25519_PRIVATE_KEY",
-        ));
-    };
-    let host = host
-        .to_str()
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with('-')
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-._@:[]".contains(&c))
-        })
-        .ok_or_else(|| io::Error::other("SSH 호스트 또는 user@host를 입력해줘."))?;
-    let key = fs::canonicalize(key)?;
-    if !key.is_file() {
-        return Err(io::Error::other("SSH 개인키 경로를 확인해줘."));
-    }
-    let mut pubfile = key.as_os_str().to_owned();
-    pubfile.push(".pub");
-    let public = public_key(&fs::read_to_string(pubfile)?)?;
-    let account = json_file(&paths.profile())
-        .and_then(|v| account_tag(&v))
-        .ok_or_else(|| io::Error::other("이 VM의 Claude Code 구독 계정에 먼저 로그인해줘."))?;
+    let (config, hints, pair) = sender_settings(paths, args)?;
     let dir = sender_dir();
     let service = units().join(SERVICE);
     let watch = units().join(WATCH);
@@ -122,11 +83,6 @@ pub fn install(paths: &Paths, args: &[OsString]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ensure_owned(&dir)?,
         Err(e) => return Err(e),
     }
-    let config = json!({"host":host,"key":key,"account":account});
-    let profile_dir = paths
-        .configured("CLAUDE_CONFIG_DIR")
-        .unwrap_or_else(|| home().join(".claude"));
-    let hints = json!({"CLAUDE_CONFIG_DIR":profile_dir});
     if json_file(&dir.join("sender.json")).is_some_and(|old| old != config)
         || json_file(&dir.join("cli-paths.json")).is_some_and(|old| old != hints)
     {
@@ -151,7 +107,7 @@ pub fn install(paths: &Paths, args: &[OsString]) -> io::Result<()> {
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", WATCH])?;
     sender_hook(&dir, true)?;
-    println!("{}", json!({"account":account,"publicKey":public}));
+    println!("{pair}");
     Ok(())
 }
 
@@ -199,12 +155,7 @@ pub fn uninstall() -> io::Result<()> {
 
 // Output one authorized_keys entry. The administrator chooses which VM keys to trust.
 pub fn receiver_key() -> io::Result<()> {
-    let pair = read_input()?;
-    let tag = pair["account"]
-        .as_str()
-        .filter(|s| valid_tag(s))
-        .ok_or_else(invalid)?;
-    let key = public_key(pair["publicKey"].as_str().ok_or_else(invalid)?)?;
+    let (tag, key) = pairing()?;
     let dest = destination();
     if crate::update::installed_order(&installed_version(&dest)?) < crate::update::version("0.13.0")
     {

@@ -642,6 +642,43 @@ fn wait_schedule(
         }
     }
 }
+
+#[test]
+fn graceful_restart_waits_until_the_scheduled_call_is_recorded() {
+    let (u, tz) = scheduled_user("00:00", "23:59");
+    let gate = u.path("home/restart-gate");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    u.fake(
+        "codex",
+        &SCHEDULE_SERVER.replace(
+            "status=completed",
+            r#"IFS= read -r ready < "$HOME/restart-gate" || exit 2
+        status=completed"#,
+        ),
+    );
+    let (mut worker, updates) = scheduled_worker(&u, &tz, "success");
+    wait_schedule(&updates, "schedule", |state| state["status"] == "running");
+    worker
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"restart\n")
+        .unwrap();
+    // The fixture holds the response until the restart request has been sent.
+    fs::write(&gate, b"continue\n").unwrap();
+    assert!(worker.wait().unwrap().success());
+    assert_eq!(
+        load(&u.path("home/.local/state/ai-usage-tray/scheduled-call.json"))["status"],
+        "ok"
+    );
+}
+
 #[test]
 fn schedule_claim_survives_races_failures_and_restarts() {
     for (scenario, expected, turns) in [

@@ -1,10 +1,13 @@
+#[cfg(target_os = "linux")]
 use crate::install::{destination, installed_version};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(target_os = "linux")]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, io,
-    os::unix::fs::PermissionsExt,
-    path::Path,
+    env, fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -38,7 +41,16 @@ pub fn installed_order(number: &str) -> Option<[u64; 3]> {
 }
 
 fn fetch(url: &str, file: &Path, limit: u64, asset: bool) -> io::Result<u16> {
+    #[cfg(target_os = "linux")]
     let mut curl = Command::new("curl");
+    #[cfg(windows)]
+    let mut curl = {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = Command::new(crate::windows::system_directory()?.join("curl.exe"));
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
     curl.args([
         "-q",
         "--silent",
@@ -113,7 +125,7 @@ fn newer<'a>(data: &'a Value, installed: &str) -> io::Result<Option<Release<'a>>
     {
         return Ok(None);
     }
-    let name = format!("ai-usage-tray-linux-{}", env::consts::ARCH);
+    let name = asset_name();
     let asset = data["assets"]
         .as_array()
         .and_then(|assets| {
@@ -145,6 +157,162 @@ fn newer<'a>(data: &'a Value, installed: &str) -> io::Result<Option<Release<'a>>
     }))
 }
 
+fn asset_name() -> String {
+    #[cfg(windows)]
+    return format!("ai-usage-tray-windows-{}.exe", env::consts::ARCH);
+    #[cfg(target_os = "linux")]
+    format!("ai-usage-tray-linux-{}", env::consts::ARCH)
+}
+
+pub enum Check {
+    Unpublished,
+    Current,
+    Available(String),
+    Downloaded(Package),
+}
+
+pub struct Package {
+    stage: tempfile::TempDir,
+    pub number: String,
+    #[cfg(windows)]
+    pub sha: String,
+    #[cfg(windows)]
+    pub size: u64,
+}
+
+impl Package {
+    pub fn binary(&self) -> PathBuf {
+        self.stage.path().join(executable_name())
+    }
+}
+
+pub fn executable_name() -> &'static str {
+    if cfg!(windows) {
+        "ai-usage-tray.exe"
+    } else {
+        "ai-usage-tray"
+    }
+}
+
+pub fn check(installed: &str, parent: &Path, download: impl FnOnce() -> bool) -> io::Result<Check> {
+    check_with(installed, parent, download, fetch)
+}
+
+fn check_with(
+    installed: &str,
+    parent: &Path,
+    download: impl FnOnce() -> bool,
+    fetch: impl Fn(&str, &Path, u64, bool) -> io::Result<u16>,
+) -> io::Result<Check> {
+    let stage = tempfile::Builder::new()
+        .prefix(".ai-usage-update-")
+        .tempdir_in(parent)?;
+    let index = stage.path().join("release.json");
+    let code = fetch(
+        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        &index,
+        1024 * 1024,
+        false,
+    )?;
+    if code == 404 {
+        return Ok(Check::Unpublished);
+    }
+    http_ok(code)?;
+    let data: Value = serde_json::from_reader(fs::File::open(index)?)
+        .map_err(|_| io::Error::other("GitHub 릴리스 정보를 읽을 수 없어."))?;
+    if data["tag_name"] == LEGACY_TAG {
+        return Ok(Check::Unpublished);
+    }
+    let Some(release) = newer(&data, installed)? else {
+        return Ok(Check::Current);
+    };
+    if !download() {
+        return Ok(Check::Available(release.number.into()));
+    }
+    let package = Package {
+        stage,
+        number: release.number.into(),
+        #[cfg(windows)]
+        sha: release.sha.into(),
+        #[cfg(windows)]
+        size: release.size,
+    };
+    let candidate = package.binary();
+    http_ok(fetch(&release.url, &candidate, release.size, true)?)?;
+    verify(&candidate, release.size, release.sha)?;
+    Ok(Check::Downloaded(package))
+}
+
+pub fn verify(candidate: &Path, size: u64, sha: &str) -> io::Result<()> {
+    let file = fs::File::open(candidate)?;
+    let mut hash = Sha256::new();
+    if (1..=MAX_BINARY).contains(&size)
+        && file.metadata()?.len() == size
+        && io::copy(&mut file.take(size + 1), &mut hash)? == size
+        && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(sha)
+    {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "릴리스 파일 무결성 검증 실패. 설치를 중단했어.",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    #[test]
+    fn selects_this_platform_and_rejects_bad_downloads() {
+        let work = tempfile::tempdir().unwrap();
+        let name = asset_name();
+        let url = format!("https://github.com/{REPO}/releases/download/v0.22.1/{name}");
+        let body = b"verified executable";
+        let digest = format!("sha256:{:x}", Sha256::digest(body));
+        let release = json!({
+            "tag_name":"v0.22.1", "draft":false, "prerelease":false, "assets":[
+                {"name":"unrelated-platform", "state":"uploaded"},
+                {"name":name, "state":"uploaded", "browser_download_url":url,
+                    "size":body.len(), "digest":digest}
+            ]
+        });
+        let attempts = Cell::new(0);
+        let fetch = |address: &str, file: &Path, limit, asset| {
+            if asset {
+                assert_eq!(address, url);
+                assert_eq!(limit, body.len() as u64);
+                attempts.set(attempts.get() + 1);
+                let corrupt = b"corrupted download!";
+                fs::write(file, if attempts.get() == 1 { body } else { corrupt })?;
+            } else {
+                fs::write(file, serde_json::to_vec(&release)?)?;
+            }
+            Ok(200)
+        };
+        assert!(matches!(
+            check_with("0.22.1", work.path(), || true, fetch).unwrap(),
+            Check::Current
+        ));
+        assert!(matches!(
+            check_with("0.22.0", work.path(), || false, fetch).unwrap(),
+            Check::Available(_)
+        ));
+        assert_eq!(attempts.get(), 0);
+        let package = match check_with("0.22.0", work.path(), || true, fetch).unwrap() {
+            Check::Downloaded(package) => package,
+            _ => panic!("new release was not downloaded"),
+        };
+        assert_eq!(fs::read(package.binary()).unwrap(), body);
+        assert!(matches!(
+            check_with("0.22.0", work.path(), || true, fetch),
+            Err(error) if error.to_string().contains("무결성")
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn report(state: &str, number: &str, as_json: bool) {
     if as_json {
         println!("{}", json!({"state":state,"version":number}));
@@ -158,58 +326,39 @@ fn report(state: &str, number: &str, as_json: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn run(action: &str, as_json: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let dest = destination();
     let installed = installed_version(&dest)?;
     // Stage alongside the installation, including on systems that mount /tmp noexec.
-    let stage = tempfile::Builder::new()
-        .prefix(".ai-usage-update-")
-        .tempdir_in(dest.parent().unwrap())?;
-    let index = stage.path().join("release.json");
-    let code = fetch(
-        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-        &index,
-        1024 * 1024,
-        false,
-    )?;
-    if code == 404 {
-        report("unpublished", &installed, as_json);
-        return Ok(());
-    }
-    http_ok(code)?;
-    let data: Value = serde_json::from_reader(fs::File::open(index)?)
-        .map_err(|_| io::Error::other("GitHub 릴리스 정보를 읽을 수 없어."))?;
-    if data["tag_name"] == LEGACY_TAG {
-        report("unpublished", &installed, as_json);
-        return Ok(());
-    }
-    let Some(release) = newer(&data, &installed)? else {
-        report("current", &installed, as_json);
-        return Ok(());
+    let package = match check(&installed, dest.parent().unwrap(), || {
+        action != "check-update"
+    })? {
+        Check::Downloaded(package) => package,
+        Check::Unpublished => {
+            report("unpublished", &installed, as_json);
+            return Ok(());
+        }
+        Check::Current => {
+            report("current", &installed, as_json);
+            return Ok(());
+        }
+        Check::Available(number) => {
+            report("available", &number, as_json);
+            return Ok(());
+        }
     };
-    if action == "check-update" {
-        report("available", release.number, as_json);
-        return Ok(());
-    }
-    let candidate = stage.path().join("ai-usage-tray");
-    http_ok(fetch(&release.url, &candidate, release.size, true)?)?;
-    let mut hash = Sha256::new();
-    let length = io::copy(&mut fs::File::open(&candidate)?, &mut hash)?;
-    if length != release.size || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(release.sha)
-    {
-        return Err(io::Error::other(
-            "릴리스 파일 무결성 검증 실패. 설치를 중단했어.",
-        ));
-    }
+    let candidate = package.binary();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))?;
     let applied = Command::new(candidate)
-        .args(["apply-update", release.number])
+        .args(["apply-update", &package.number])
         .output()?;
     let result = std::str::from_utf8(&applied.stdout)
         .ok()
         .and_then(|s| s.trim().split_once(' '));
     match result {
-        Some(("installed", n)) if applied.status.success() && n == release.number => {
+        Some(("installed", n)) if applied.status.success() && n == package.number => {
             report("installed", n, as_json)
         }
         Some(("current", n)) if applied.status.success() && version(n).is_some() => {

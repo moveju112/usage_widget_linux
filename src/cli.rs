@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 pub fn command(paths: &Paths, name: &str) -> Option<Command> {
     let cli = paths.find_cli(name)?;

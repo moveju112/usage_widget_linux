@@ -53,7 +53,7 @@ fn resume(pid: u32) -> io::Result<()> {
     Err(io::Error::other("CLI 시작 스레드를 찾을 수 없어."))
 }
 
-pub(super) fn spawn(mut command: Command) -> io::Result<(Child, OwnedHandle)> {
+pub(crate) fn spawn(mut command: Command) -> io::Result<(Child, OwnedHandle)> {
     let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

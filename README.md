@@ -2,7 +2,7 @@
 
 Windows 작업 표시줄과 Linux GNOME 패널에 Claude Code와 Codex의 5시간·7일 사용량을 표시합니다. Linux는 GNOME Shell 46과 50을 지원합니다.
 
-Claude Code가 Fable처럼 모델별 주간 한도를 알려주면 상세 메뉴에 함께 보여줍니다. GNOME에서는 모델 사용량이 7일 전체 사용량보다 높으면 패널에 모델 첫 글자 표시가 붙습니다. 이 값은 메인 PC의 Claude Code 캐시에서 읽습니다.
+Claude Code가 Fable처럼 모델별 주간 한도를 알려주면 상세 메뉴에 함께 보여줍니다. 모델 사용량이 7일 전체 사용량보다 높으면 작업 표시줄 또는 패널에 모델 첫 글자 표시가 붙습니다. 이 값은 메인 PC의 Claude Code 캐시에서 읽습니다.
 
 ## Windows 실행
 
@@ -10,11 +10,11 @@ Claude Code가 Fable처럼 모델별 주간 한도를 알려주면 상세 메뉴
 
 소스에서 빌드하려면 Windows에서 `cargo build --release --locked`를 실행하세요.
 
-사용량은 주 모니터의 가로 작업 표시줄에서 알림 영역 옆에 표시됩니다. 위젯 또는 알림 영역 아이콘을 클릭하면 상세 사용량, 새로고침, 로그인 시 실행, Codex 주간 초기화 자동 깨우기, 종료를 선택할 수 있습니다. 작업 표시줄이 붐비면 메뉴에서 위젯을 끄고 알림 영역 아이콘으로 확인할 수 있습니다.
+사용량은 주 모니터의 가로 작업 표시줄에 표시됩니다. 위젯 또는 알림 영역 아이콘을 클릭하면 상세 사용량, 왼쪽·오른쪽 위치, 표시 방식, Claude·Codex 예약, Claude 이벤트 파일 경로, 로그인 시 실행과 주간 초기화 자동 깨우기를 설정할 수 있습니다. 작업 표시줄이 붐비면 메뉴에서 위젯을 끄고 알림 영역 아이콘으로 확인할 수 있습니다.
 
 Claude Code 사용량은 로컬 CLI 캐시에서 읽습니다. 상태줄 입력도 반영하려면 Claude Code의 `statusLine` 명령에 실행 파일의 절대 경로와 `capture`를 지정하세요. 기존 상태줄 출력에 써야 할 JSON은 `forward`로 전달할 수 있습니다.
 
-Windows의 설정은 `%LOCALAPPDATA%\ai-usage-tray\config`에 저장됩니다. 이벤트 파일을 쓰려면 이 폴더에 `claude-events-path` 파일을 만들고 기존 이벤트 파일 또는 폴더의 절대 경로를 한 줄로 적으세요. 예약 호출은 같은 폴더의 `schedule.json`·`claude-schedule.json`을 읽습니다. GNOME 전용 설정 화면과 SSH 송수신, 내장 업데이트는 아래 Linux 절에서 다룹니다.
+Windows 설정은 `%LOCALAPPDATA%\ai-usage-tray\config`에 저장됩니다.
 
 ## 메인 PC (GNOME) 설치
 
@@ -70,6 +70,10 @@ install -d -m 700 ~/.ssh
 
 연결을 끊으려면 VM에서 `./ai-usage-tray sender-uninstall`을 실행하고, 메인 PC의 `~/.ssh/authorized_keys`에서 `ai-usage-tray-sender`로 끝나는 해당 줄을 지우세요.
 
+Windows를 송신기로 쓸 때는 OpenSSH 클라이언트와 전용 Ed25519 키를 준비하세요. PowerShell에서 `.\ai-usage-tray.exe sender-install user@main-pc "$HOME\.ssh\ai-usage-tray" | Set-Content -Encoding ascii vm-pair.json`을 실행합니다. Claude Code 상태줄에는 실행 파일의 절대 경로와 `sender capture`를 지정합니다. 기존 상태줄 명령에 JSON을 전달하려면 `sender forward`로 연결합니다. 송신 작업은 로그인 세션에서 백그라운드로 실행됩니다. 해제할 때는 `sender-uninstall`을 실행하고 상태줄 명령을 원래대로 복원합니다.
+
+Windows를 메인 PC로 쓸 때는 기본 셸이 `cmd.exe`인 OpenSSH 서버를 앱을 실행하는 계정에 준비하세요. `cmd.exe`에서 `ai-usage-tray.exe receiver-key < vm-pair.json > vm-key.txt`를 실행하고 `vm-key.txt`의 한 줄을 그 계정의 `authorized_keys`에 추가합니다. [Windows OpenSSH 키 파일 위치](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-server-configuration#authorizedkeysfile)
+
 ## 참고: 별도 코딩 에이전트를 쓰는 경우 (claude.json)
 
 > 이 절은 Claude Code 터미널 대신 별도 코딩 에이전트나 도구를 사용하는 분을 위한 참고사항입니다. Claude Code만 사용한다면 건너뛰어도 됩니다.
@@ -105,6 +109,10 @@ python3 -c 'import json,hashlib,os; u=json.load(open(os.path.expanduser("~/.clau
 파일은 임시 파일에 쓴 뒤 같은 폴더에서 이름을 바꾸는 방식으로 교체하고, 16KB를 넘기지 않아야 합니다. 에이전트에게는 이 절을 그대로 전달하면 됩니다.
 
 ## 업데이트와 제거
+
+Windows와 GNOME은 기본으로 30분마다 GitHub 안정 릴리스를 확인합니다. 새 버전은 SHA-256 검증 후 설치하고 예약 호출 중이면 완료 뒤 다시 시작합니다. 트레이의 `자동 업데이트`를 끄거나 `프로그램 업데이트`로 직접 확인할 수 있습니다.
+
+Windows `v0.22.0`에서 올라올 때는 `v0.23.0` 이상 실행 파일을 한 번 직접 내려받아 교체하세요. 이후에도 바탕 화면 바로가기나 로그인 시 실행에 등록한 실행 파일은 같은 경로에 두세요. 최신 버전으로 연결하는 데 사용됩니다.
 
 ```bash
 tray="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/ai-usage-tray@local/ai-usage-tray"

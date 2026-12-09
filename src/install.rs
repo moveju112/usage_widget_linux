@@ -66,12 +66,6 @@ fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
         Err(e) => Err(e),
     }
 }
-pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
 pub(crate) fn shell_quote(path: &Path) -> String {
     let s = path.to_string_lossy();
     if s.bytes()

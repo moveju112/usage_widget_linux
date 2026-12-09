@@ -5,7 +5,11 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool, mpsc},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -56,6 +60,32 @@ impl Provider {
             Self::Claude => "claudeSchedule",
             Self::Codex => "schedule",
         }
+    }
+
+    #[cfg(windows)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn save_config(self, earlier: &Value, next: &Value) -> io::Result<()> {
+        if next["enabled"] == true && Schedule::parse(next, self).is_none() {
+            return Err(io::Error::other(
+                "시간은 HH:MM, 호출 횟수는 1~3회, 시간 범위는 1~1440분으로 입력해. 모델은 CLI 모델 ID 또는 빈칸으로 둬.",
+            ));
+        }
+        let dir = config_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(self.config_file());
+        if &read_optional(&path)? != earlier {
+            return Err(io::Error::other(
+                "다른 창에서 예약을 바꿨어. 예약 창을 다시 열어.",
+            ));
+        }
+        record(&path, next)
     }
 }
 
@@ -215,7 +245,7 @@ unsafe extern "C" {
     #[link_name = "_mktime64"]
     fn windows_mktime(time: *mut libc::tm) -> i64;
 }
-fn read_optional(path: &Path) -> io::Result<Value> {
+pub(crate) fn read_optional(path: &Path) -> io::Result<Value> {
     match fs::read(path) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)?;
@@ -396,12 +426,17 @@ pub fn watch(
     provider: Provider,
     paths: Arc<Paths>,
     cancel: Arc<AtomicBool>,
+    calls: Arc<RwLock<()>>,
     updates: mpsc::Receiver<Value>,
     mut publish: impl FnMut(Update),
 ) {
     let mut previous = Value::Null;
     let mut reset = None;
     loop {
+        let Ok(call_guard) = calls.read() else { break };
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut changed = |value: Value| {
             if value != previous {
                 previous = value.clone();
@@ -424,6 +459,7 @@ pub fn watch(
             });
             publish(Update::WeeklyFinished(success));
         }
+        drop(call_guard);
         match updates.recv_timeout(Duration::from_secs(2)) {
             Ok(snapshot) if !cancel.load(std::sync::atomic::Ordering::Relaxed) => {
                 reset = match weekly::observe(&snapshot) {

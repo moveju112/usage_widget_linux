@@ -1,11 +1,13 @@
 #![cfg(windows)]
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
     path::Path,
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::tempdir;
 
@@ -22,6 +24,65 @@ fn tray(root: &Path, action: &str) -> Command {
         .env("CODEX_HOME", root.join(".codex"))
         .env("PATH", root.join("bin"));
     command
+}
+
+fn send_json(command: &mut Command, data: &Value) -> std::process::Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(data.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn windows_queues_and_receives_the_same_ssh_packet_as_linux() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let sender = root.join("data/ai-usage-tray/sender");
+    fs::create_dir_all(&sender).unwrap();
+    fs::create_dir_all(root.join(".claude")).unwrap();
+    let account = format!(
+        "{:x}",
+        Sha256::digest("ai-usage-tray/claude/v1/test-account")
+    );
+    fs::write(
+        root.join(".claude/.claude.json"),
+        json!({"oauthAccount":{"accountUuid":"test-account"}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sender.join("sender.json"),
+        json!({"account":account}).to_string(),
+    )
+    .unwrap();
+    let payload = json!({"rate_limits":{"five_hour":{"used_percentage":42}}});
+    let captured = send_json(tray(root, "sender").arg("forward"), &payload);
+    assert!(captured.status.success());
+    assert_eq!(captured.stdout, payload.to_string().as_bytes());
+    let packet: Value =
+        serde_json::from_slice(&fs::read(sender.join("pending.json")).unwrap()).unwrap();
+    let ack = send_json(tray(root, "receive").arg(&account), &packet);
+    assert!(ack.status.success(), "{ack:?}");
+    assert_eq!(ack.stdout, b"ok\n");
+    let view = tray(root, "once").output().unwrap();
+    let state: Value = serde_json::from_slice(&view.stdout).unwrap();
+    assert_eq!(state["claude"]["windows"][0]["percent"], 42);
+
+    let other = "b".repeat(64);
+    let refused = send_json(
+        tray(root, "receive").arg(&other),
+        &json!({"v":1,"account":other,"received":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),"windows":packet["windows"]}),
+    );
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
 }
 
 #[test]

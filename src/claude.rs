@@ -238,13 +238,10 @@ pub struct Reader {
     profile_version: Option<(PathBuf, Option<Signature>)>,
     hook_version: Option<(String, Option<Signature>)>,
     identity: String,
-    #[cfg(target_os = "linux")]
     account: Option<String>,
     event_account: Option<String>,
     events: events::FileSource,
-    #[cfg(target_os = "linux")]
     remote_version: Option<Signature>,
-    #[cfg(target_os = "linux")]
     remote: Option<Value>,
     local: Option<Value>,
     hook: Option<Value>,
@@ -257,10 +254,7 @@ impl Reader {
         if self.profile_version.as_ref() != Some(&version) {
             let data = json_file(&profile).unwrap_or_default();
             self.identity = scope(&profile, &data);
-            #[cfg(target_os = "linux")]
-            {
-                self.account = crate::relay::account_tag(&data);
-            }
+            self.account = crate::relay::account_tag(&data);
             self.event_account = events::account_id(&data);
             self.local = local(&data, at);
             self.profile_version = Some(version);
@@ -271,17 +265,11 @@ impl Reader {
         } else {
             empty("Claude Code", "missing")
         };
-        #[cfg(target_os = "linux")]
         let remote = self.remote_read();
-        #[cfg(windows)]
-        let remote = None;
-        #[cfg(target_os = "linux")]
+        if self.account.is_none()
+            && let Some(remote) = remote
         {
-            if self.account.is_none()
-                && let Some(remote) = remote
-            {
-                return merge_windows([&remote]).unwrap_or(remote);
-            }
+            return merge_windows([&remote]).unwrap_or(remote);
         }
         let file = self
             .events
@@ -294,7 +282,6 @@ impl Reader {
         .unwrap_or(local)
     }
 
-    #[cfg(target_os = "linux")]
     fn remote_read(&mut self) -> Option<Value> {
         let path = cache().join("claude-remote.json");
         let version = signature(&path);

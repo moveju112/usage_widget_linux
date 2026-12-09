@@ -38,6 +38,12 @@ pub fn windows_data() -> PathBuf {
 pub fn json_file(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
 pub fn atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(
         path.parent()
@@ -92,7 +98,11 @@ pub struct Paths {
 }
 impl Paths {
     pub fn load() -> Self {
-        let hints = env::current_exe()
+        #[cfg(windows)]
+        let executable = crate::windows::updates::launcher();
+        #[cfg(target_os = "linux")]
+        let executable = env::current_exe();
+        let hints = executable
             .ok()
             .and_then(|p| json_file(&p.with_file_name("cli-paths.json")))
             .unwrap_or_default();

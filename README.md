@@ -1,8 +1,20 @@
 # AI Usage Tray
 
-GNOME 패널에 Claude Code와 Codex의 5시간·7일 사용량을 표시합니다. GNOME Shell 46과 50을 지원합니다.
+Windows 작업 표시줄과 Linux GNOME 패널에 Claude Code와 Codex의 5시간·7일 사용량을 표시합니다. Linux는 GNOME Shell 46과 50을 지원합니다.
 
-Claude Code가 Fable처럼 모델별 주간 한도를 알려주면 상세 메뉴의 7일 아래에 함께 보여줍니다. 모델 사용량이 7일 전체 사용량보다 높으면 패널에 모델 첫 글자 표시가 붙습니다. 이 값은 메인 PC의 Claude Code 캐시에서만 읽으며, VM 연결이나 이벤트 파일로는 전달되지 않습니다.
+Claude Code가 Fable처럼 모델별 주간 한도를 알려주면 상세 메뉴에 함께 보여줍니다. GNOME에서는 모델 사용량이 7일 전체 사용량보다 높으면 패널에 모델 첫 글자 표시가 붙습니다. 이 값은 메인 PC의 Claude Code 캐시에서 읽습니다.
+
+## Windows 실행
+
+[Windows x64 실행 파일](https://github.com/moveju112/usage_widget_linux/releases/latest/download/ai-usage-tray-windows-x86_64.exe)을 내려받아 더블클릭하세요. 실행할 PC에는 Rust를 설치할 필요가 없습니다. Claude Code와 Codex CLI에는 각각 로그인해 두세요.
+
+소스에서 빌드하려면 Windows에서 `cargo build --release --locked`를 실행하세요.
+
+사용량은 주 모니터의 가로 작업 표시줄에서 알림 영역 옆에 표시됩니다. 위젯 또는 알림 영역 아이콘을 클릭하면 상세 사용량, 새로고침, 로그인 시 실행, Codex 주간 초기화 자동 깨우기, 종료를 선택할 수 있습니다. 작업 표시줄이 붐비면 메뉴에서 위젯을 끄고 알림 영역 아이콘으로 확인할 수 있습니다.
+
+Claude Code 사용량은 로컬 CLI 캐시에서 읽습니다. 상태줄 입력도 반영하려면 Claude Code의 `statusLine` 명령에 실행 파일의 절대 경로와 `capture`를 지정하세요. 기존 상태줄 출력에 써야 할 JSON은 `forward`로 전달할 수 있습니다.
+
+Windows의 설정은 `%LOCALAPPDATA%\ai-usage-tray\config`에 저장됩니다. 이벤트 파일을 쓰려면 이 폴더에 `claude-events-path` 파일을 만들고 기존 이벤트 파일 또는 폴더의 절대 경로를 한 줄로 적으세요. 예약 호출은 같은 폴더의 `schedule.json`·`claude-schedule.json`을 읽습니다. GNOME 전용 설정 화면과 SSH 송수신, 내장 업데이트는 아래 Linux 절에서 다룹니다.
 
 ## 메인 PC (GNOME) 설치
 

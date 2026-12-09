@@ -1,8 +1,9 @@
 use crate::common::{Paths, empty};
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
     env,
-    os::unix::process::CommandExt,
     process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,6 +12,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+mod windows;
 
 pub fn command(paths: &Paths, name: &str) -> Option<Command> {
     let cli = paths.find_cli(name)?;
@@ -38,8 +41,14 @@ pub fn run(
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    let Ok((mut child, job)) = windows::spawn(cmd) else {
+        return empty(source, "error");
+    };
+    #[cfg(unix)]
     let Ok(mut child) = cmd.spawn() else {
         return empty(source, "error");
     };
@@ -74,6 +83,17 @@ pub fn run(
             thread::sleep(Duration::from_millis(10));
         }
     }
+    #[cfg(windows)]
+    drop(job);
+    #[cfg(unix)]
+    stop_group(&child, &io_job);
+    let _ = child.wait();
+    let _ = io_job.join();
+    result
+}
+
+#[cfg(unix)]
+fn stop_group(child: &std::process::Child, io_job: &thread::JoinHandle<()>) {
     // The dedicated group includes CLI launcher children. Its leader is still unreaped.
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGTERM);
@@ -85,7 +105,4 @@ pub fn run(
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let _ = child.wait();
-    let _ = io_job.join();
-    result
 }

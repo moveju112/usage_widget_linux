@@ -1,7 +1,9 @@
 use super::{read_optional, record, state_dir};
 use crate::common::now;
 use serde_json::{Value, json};
-use std::{env, fs, io, process::Command};
+#[cfg(unix)]
+use std::{env, process::Command};
+use std::{fs, io};
 
 pub const RECORD: &str = "codex-weekly-wake.json";
 const MAX_AGE: f64 = 15.0 * 60.0;
@@ -33,6 +35,7 @@ fn weekly_window(windows: &[Value]) -> Option<&Value> {
     windows.iter().find(|window| window["minutes"] == 10080)
 }
 
+#[cfg(unix)]
 fn enabled() -> io::Result<bool> {
     let exe = env::current_exe()?;
     let schemas = exe.with_file_name("schemas");
@@ -53,6 +56,23 @@ fn enabled() -> io::Result<bool> {
         (true, b"false\n") => Ok(false),
         _ => Err(io::Error::other("주간 초기화 설정을 읽을 수 없어.")),
     }
+}
+
+#[cfg(windows)]
+pub fn enabled() -> io::Result<bool> {
+    match read_optional(&super::config_dir().join(RECORD))? {
+        value if value.is_null() => Ok(true),
+        value => value["enabled"]
+            .as_bool()
+            .ok_or_else(|| io::Error::other("주간 초기화 설정을 읽을 수 없어.")),
+    }
+}
+
+#[cfg(windows)]
+pub fn set_enabled(enabled: bool) -> io::Result<()> {
+    let dir = super::config_dir();
+    fs::create_dir_all(&dir)?;
+    record(&dir.join(RECORD), &json!({"enabled": enabled}))
 }
 
 pub fn observe(snapshot: &Value) -> io::Result<Option<Reset>> {
@@ -76,7 +96,8 @@ pub fn observe(snapshot: &Value) -> io::Result<Option<Reset>> {
     fs::create_dir_all(&dir)?;
     let path = dir.join(RECORD);
     let lock = fs::OpenOptions::new()
-        .append(true)
+        .write(true)
+        .truncate(false)
         .create(true)
         .open(path.with_extension("lock"))?;
     match lock.try_lock() {

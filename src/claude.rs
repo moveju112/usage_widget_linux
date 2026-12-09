@@ -2,10 +2,13 @@ pub(crate) mod events;
 use crate::{cli, common::*, schedule::Call};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Duration,
@@ -51,7 +54,8 @@ pub fn capture(paths: &Paths, raw: &[u8], at: f64) -> io::Result<()> {
     fs::create_dir_all(&dir)?;
     let target = dir.join("claude.json");
     let lock = fs::OpenOptions::new()
-        .append(true)
+        .write(true)
+        .truncate(false)
         .create(true)
         .open(dir.join("capture.lock"))?;
     lock.lock()?;
@@ -218,9 +222,15 @@ fn merge_windows<'a>(sources: impl IntoIterator<Item = &'a Value>) -> Option<Val
     Some(merged)
 }
 
+#[cfg(unix)]
 pub(crate) type Signature = (u64, u64, i64, i64, u64);
+#[cfg(windows)]
+pub(crate) type Signature = (u64, u64, u64);
 pub(crate) fn signature(path: &Path) -> Option<Signature> {
     let m = fs::metadata(path).ok()?;
+    #[cfg(windows)]
+    return Some((m.creation_time(), m.last_write_time(), m.file_size()));
+    #[cfg(unix)]
     Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
 }
 #[derive(Default)]
@@ -228,10 +238,13 @@ pub struct Reader {
     profile_version: Option<(PathBuf, Option<Signature>)>,
     hook_version: Option<(String, Option<Signature>)>,
     identity: String,
+    #[cfg(target_os = "linux")]
     account: Option<String>,
     event_account: Option<String>,
     events: events::FileSource,
+    #[cfg(target_os = "linux")]
     remote_version: Option<Signature>,
+    #[cfg(target_os = "linux")]
     remote: Option<Value>,
     local: Option<Value>,
     hook: Option<Value>,
@@ -244,16 +257,13 @@ impl Reader {
         if self.profile_version.as_ref() != Some(&version) {
             let data = json_file(&profile).unwrap_or_default();
             self.identity = scope(&profile, &data);
-            self.account = crate::relay::account_tag(&data);
+            #[cfg(target_os = "linux")]
+            {
+                self.account = crate::relay::account_tag(&data);
+            }
             self.event_account = events::account_id(&data);
             self.local = local(&data, at);
             self.profile_version = Some(version);
-        }
-        let remote_path = cache().join("claude-remote.json");
-        let version = signature(&remote_path);
-        if self.remote_version != version {
-            self.remote = json_file(&remote_path);
-            self.remote_version = version;
         }
         let has_cli = paths.find_cli("claude").is_some();
         let local = if has_cli {
@@ -261,23 +271,17 @@ impl Reader {
         } else {
             empty("Claude Code", "missing")
         };
-        let remote = self.remote.as_ref().filter(|v| {
-            self.account
-                .as_ref()
-                .is_none_or(|id| v["account"].as_str() == Some(id))
-        });
-        let remote = remote.map(|r| {
-            snapshot(
-                "SSH",
-                r["windows"].as_array().cloned().unwrap_or_default(),
-                r["received"].as_f64(),
-                "ok",
-            )
-        });
-        if self.account.is_none()
-            && let Some(remote) = remote
+        #[cfg(target_os = "linux")]
+        let remote = self.remote_read();
+        #[cfg(windows)]
+        let remote = None;
+        #[cfg(target_os = "linux")]
         {
-            return merge_windows([&remote]).unwrap_or(remote);
+            if self.account.is_none()
+                && let Some(remote) = remote
+            {
+                return merge_windows([&remote]).unwrap_or(remote);
+            }
         }
         let file = self
             .events
@@ -288,6 +292,27 @@ impl Reader {
                 .flatten(),
         )
         .unwrap_or(local)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remote_read(&mut self) -> Option<Value> {
+        let path = cache().join("claude-remote.json");
+        let version = signature(&path);
+        if self.remote_version != version {
+            self.remote = json_file(&path);
+            self.remote_version = version;
+        }
+        let remote = self.remote.as_ref().filter(|v| {
+            self.account
+                .as_ref()
+                .is_none_or(|id| v["account"].as_str() == Some(id))
+        })?;
+        Some(snapshot(
+            "SSH",
+            remote["windows"].as_array().cloned().unwrap_or_default(),
+            remote["received"].as_f64(),
+            "ok",
+        ))
     }
 
     fn local_read(&mut self, at: f64) -> Value {

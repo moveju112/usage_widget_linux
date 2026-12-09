@@ -12,11 +12,17 @@ use std::{
 pub(crate) mod weekly;
 
 pub fn config_dir() -> PathBuf {
+    #[cfg(windows)]
+    return windows_data().join("config");
+    #[cfg(unix)]
     env_path("XDG_CONFIG_HOME")
         .unwrap_or_else(|| home().join(".config"))
         .join("ai-usage-tray")
 }
 pub fn state_dir() -> PathBuf {
+    #[cfg(windows)]
+    return windows_data().join("state");
+    #[cfg(unix)]
     env_path("XDG_STATE_HOME")
         .unwrap_or_else(|| home().join(".local/state"))
         .join("ai-usage-tray")
@@ -168,12 +174,26 @@ impl Window {
     }
 }
 fn local_day(at: i64) -> Option<NaiveDate> {
-    let raw: libc::time_t = at;
+    local_datetime(at).map(|date| date.date())
+}
+
+pub(crate) fn local_datetime(at: i64) -> Option<chrono::NaiveDateTime> {
+    let raw = libc::time_t::try_from(at).ok()?;
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    #[cfg(unix)]
     if unsafe { libc::localtime_r(&raw, &mut tm) }.is_null() {
         return None;
     }
-    NaiveDate::from_ymd_opt(tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32)
+    #[cfg(windows)]
+    if unsafe { libc::localtime_s(&mut tm, &raw) } != 0 {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32)?
+        .and_hms_opt(
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+            tm.tm_sec.min(59) as u32,
+        )
 }
 fn local_epoch(day: NaiveDate, time: NaiveTime) -> Option<i64> {
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
@@ -183,9 +203,17 @@ fn local_epoch(day: NaiveDate, time: NaiveTime) -> Option<i64> {
     tm.tm_hour = time.hour() as i32;
     tm.tm_min = time.minute() as i32;
     tm.tm_isdst = -1;
+    #[cfg(unix)]
     let at = unsafe { libc::mktime(&mut tm) };
+    #[cfg(windows)]
+    let at = unsafe { windows_mktime(&mut tm) };
     // Skip an interval with a nonexistent endpoint during the spring DST transition.
     (at >= 0 && tm.tm_hour == time.hour() as i32 && tm.tm_min == time.minute() as i32).then_some(at)
+}
+#[cfg(windows)]
+unsafe extern "C" {
+    #[link_name = "_mktime64"]
+    fn windows_mktime(time: *mut libc::tm) -> i64;
 }
 fn read_optional(path: &Path) -> io::Result<Value> {
     match fs::read(path) {
@@ -202,8 +230,13 @@ fn read_optional(path: &Path) -> io::Result<Value> {
 }
 fn record(path: &Path, data: &Value) -> io::Result<()> {
     atomic(path, &serde_json::to_vec(data)?, 0o600)?;
-    fs::File::open(path)?.sync_all()?;
-    fs::File::open(path.parent().unwrap())?.sync_all()
+    #[cfg(windows)]
+    return fs::OpenOptions::new().write(true).open(path)?.sync_all();
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()?;
+        fs::File::open(path.parent().unwrap())?.sync_all()
+    }
 }
 fn last_attempt(last: &Value) -> io::Result<Option<(NaiveDate, NaiveDate)>> {
     if last.is_null() {
@@ -291,7 +324,8 @@ fn tick(
 
     fs::create_dir_all(&dir)?;
     let lock = fs::OpenOptions::new()
-        .append(true)
+        .write(true)
+        .truncate(false)
         .create(true)
         .open(path.with_extension("lock"))?;
     match lock.try_lock() {

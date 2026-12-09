@@ -1,5 +1,5 @@
 use crate::{
-    common::{atomic, json_file, now, windows_data},
+    common::{atomic, json_file, now, open_lock_file, windows_data},
     schedule::config_dir,
     update::{self, Check, Package},
 };
@@ -34,10 +34,7 @@ fn enabled() -> bool {
 
 fn installation_lock(dir: &Path) -> io::Result<fs::File> {
     fs::create_dir_all(dir)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("install.lock"))?;
+    let file = open_lock_file(&dir.join("install.lock"))?;
     file.lock()?;
     Ok(file)
 }

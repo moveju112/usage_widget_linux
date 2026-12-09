@@ -44,6 +44,13 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
         result => result,
     }
 }
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .create(true)
+        .open(path)
+}
 pub fn atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(
         path.parent()

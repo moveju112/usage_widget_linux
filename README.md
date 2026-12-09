@@ -112,7 +112,7 @@ python3 -c 'import json,hashlib,os; u=json.load(open(os.path.expanduser("~/.clau
 
 Windows와 GNOME은 기본으로 30분마다 GitHub 안정 릴리스를 확인합니다. 새 버전은 SHA-256 검증 후 설치하고 예약 호출 중이면 완료 뒤 다시 시작합니다. 트레이의 `자동 업데이트`를 끄거나 `프로그램 업데이트`로 직접 확인할 수 있습니다.
 
-Windows `v0.22.0`에서 올라올 때는 `v0.23.0` 이상 실행 파일을 한 번 직접 내려받아 교체하세요. 이후에도 바탕 화면 바로가기나 로그인 시 실행에 등록한 실행 파일은 같은 경로에 두세요. 최신 버전으로 연결하는 데 사용됩니다.
+Windows `v0.22.0`에서 올라올 때는 `v0.23.1` 이상 실행 파일을 한 번 직접 내려받아 교체하세요. 이후에도 바탕 화면 바로가기나 로그인 시 실행에 등록한 실행 파일은 같은 경로에 두세요. 최신 버전으로 연결하는 데 사용됩니다.
 
 ```bash
 tray="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/ai-usage-tray@local/ai-usage-tray"

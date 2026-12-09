@@ -130,10 +130,7 @@ fn valid_tag(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 fn locked(path: &Path) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)?;
+    let file = open_lock_file(path)?;
     file.lock()?;
     Ok(file)
 }

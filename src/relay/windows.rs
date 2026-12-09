@@ -101,10 +101,7 @@ pub fn worker() -> io::Result<()> {
     if !dir.join("sender.json").is_file() {
         return Ok(());
     }
-    let worker = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(dir.join("worker.lock"))?;
+    let worker = open_lock_file(&dir.join("worker.lock"))?;
     match worker.try_lock() {
         Ok(()) => (),
         Err(fs::TryLockError::WouldBlock) => return Ok(()),

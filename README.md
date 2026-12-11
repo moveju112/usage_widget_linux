@@ -4,13 +4,15 @@ Windows 작업 표시줄과 Linux GNOME 패널에 Claude Code와 Codex의 5시�
 
 Claude Code가 Fable처럼 모델별 주간 한도를 알려주면 상세 메뉴에 함께 보여줍니다. 모델 사용량이 7일 전체 사용량보다 높으면 작업 표시줄 또는 패널에 모델 첫 글자 표시가 붙습니다. 이 값은 메인 PC의 Claude Code 캐시에서 읽습니다.
 
+트레이 설정의 `상세 메뉴 모양`에서 `1안 · 서비스별 게이지`와 `3안 · 이중 링 카드`를 고를 수 있습니다.
+
 ## Windows 실행
 
-[Windows x64 실행 파일](https://github.com/moveju112/usage_widget_linux/releases/latest/download/ai-usage-tray-windows-x86_64.exe)을 내려받아 더블클릭하세요. 실행할 PC에는 Rust를 설치할 필요가 없습니다. Claude Code와 Codex CLI에는 각각 로그인해 두세요.
+[Windows x64 실행 파일](https://github.com/moveju112/usage_widget_ver2/releases/latest/download/ai-usage-tray-windows-x86_64.exe)을 내려받아 더블클릭하세요. 실행할 PC에는 Rust를 설치할 필요가 없습니다. Claude Code와 Codex CLI에는 각각 로그인해 두세요.
 
 소스에서 빌드하려면 Windows에서 `cargo build --release --locked`를 실행하세요.
 
-사용량은 주 모니터의 가로 작업 표시줄에 표시됩니다. 위젯 또는 알림 영역 아이콘을 클릭하면 상세 사용량, 왼쪽·오른쪽 위치, 표시 방식, Claude·Codex 예약, Claude 이벤트 파일 경로, 로그인 시 실행과 주간 초기화 자동 깨우기를 설정할 수 있습니다. 작업 표시줄이 붐비면 메뉴에서 위젯을 끄고 알림 영역 아이콘으로 확인할 수 있습니다.
+사용량은 주 모니터의 가로 작업 표시줄에 표시됩니다. 위젯 또는 알림 영역 아이콘을 클릭하면 상세 사용량이 열립니다. 상세 화면의 톱니바퀴를 누르거나 트레이 아이콘을 오른쪽 클릭하면 표시 방식, Claude·Codex 예약, Claude 이벤트 파일 경로, 로그인 시 실행 등을 설정할 수 있습니다. 작업 표시줄이 붐비면 설정에서 위젯을 끄고 알림 영역 아이콘으로 확인할 수 있습니다.
 
 Claude Code 사용량은 로컬 CLI 캐시에서 읽습니다. 상태줄 입력도 반영하려면 Claude Code의 `statusLine` 명령에 실행 파일의 절대 경로와 `capture`를 지정하세요. 기존 상태줄 출력에 써야 할 JSON은 `forward`로 전달할 수 있습니다.
 
@@ -20,7 +22,7 @@ Windows 설정은 `%LOCALAPPDATA%\ai-usage-tray\config`에 저장됩니다.
 
 ```bash
 file="ai-usage-tray-linux-$(uname -m)"
-curl -fL -o "$file" "https://github.com/moveju112/usage_widget_linux/releases/latest/download/$file"
+curl -fL -o "$file" "https://github.com/moveju112/usage_widget_ver2/releases/latest/download/$file"
 chmod u+x "$file"
 "./$file" install
 "./$file" start
@@ -42,7 +44,7 @@ Codex 7일 사용률이 양수에서 0%로 초기화되면 모델을 한 번 호
 
 ```bash
 ssh user@main-pc true   # 처음이면 호스트 키를 확인하고 수락하세요. 로그인 실패는 무시해도 됩니다
-curl -fL -o ai-usage-tray "https://github.com/moveju112/usage_widget_linux/releases/latest/download/ai-usage-tray-linux-$(uname -m)"
+curl -fL -o ai-usage-tray "https://github.com/moveju112/usage_widget_ver2/releases/latest/download/ai-usage-tray-linux-$(uname -m)"
 chmod u+x ai-usage-tray
 install -d -m 700 ~/.ssh
 ssh-keygen -t ed25519 -N '' -f ~/.ssh/ai-usage-tray
@@ -112,7 +114,7 @@ python3 -c 'import json,hashlib,os; u=json.load(open(os.path.expanduser("~/.clau
 
 Windows와 GNOME은 기본으로 30분마다 GitHub 안정 릴리스를 확인합니다. 새 버전은 SHA-256 검증 후 설치하고 예약 호출 중이면 완료 뒤 다시 시작합니다. 트레이의 `자동 업데이트`를 끄거나 `프로그램 업데이트`로 직접 확인할 수 있습니다.
 
-Windows `v0.22.0`에서 올라올 때는 `v0.23.1` 이상 실행 파일을 한 번 직접 내려받아 교체하세요. 이후에도 바탕 화면 바로가기나 로그인 시 실행에 등록한 실행 파일은 같은 경로에 두세요. 최신 버전으로 연결하는 데 사용됩니다.
+저장소 주소가 바뀌어 `v0.23.1` 이하에서는 최신 실행 파일을 한 번 직접 내려받아야 합니다. Windows는 기존 실행 파일과 같은 경로에 교체하고, GNOME은 위 설치 절차의 `install`을 실행한 뒤 트레이 설정에서 다시 시작하세요.
 
 ```bash
 tray="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/ai-usage-tray@local/ai-usage-tray"

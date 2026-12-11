@@ -11,7 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const REPO: &str = "moveju112/usage_widget_linux";
+const REPO: &str = "moveju112/usage_widget_ver2";
 // This tag was published before the project restarted its numbering at 0.1.0.
 const LEGACY_TAG: &str = "v1.1.0";
 const MAX_BINARY: u64 = 32 * 1024 * 1024;

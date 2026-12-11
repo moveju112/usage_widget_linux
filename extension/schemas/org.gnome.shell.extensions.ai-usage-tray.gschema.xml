@@ -11,8 +11,8 @@
       <summary>패널의 서비스 아이콘과 5시간·7일 사용량 표시 방식</summary>
     </key>
     <key name="layout" type="s">
-      <choices><choice value="auto"/><choice value="list"/><choice value="meters"/><choice value="columns"/></choices>
-      <default>'auto'</default>
+      <choices><choice value="auto"/><choice value="list"/><choice value="meters"/><choice value="columns"/><choice value="cards"/></choices>
+      <default>'meters'</default>
       <summary>상세 메뉴 표시 방식</summary>
     </key>
     <key name="auto-update" type="b">

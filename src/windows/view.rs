@@ -17,11 +17,11 @@ impl Display {
             panel: ["inline", "stacked", "rings"]
                 .iter()
                 .position(|key| value["panel"] == *key)
-                .unwrap_or(2),
-            layout: ["auto", "list", "meters", "columns"]
+                .unwrap_or(0),
+            layout: ["auto", "list", "meters", "columns", "cards"]
                 .iter()
                 .position(|key| value["layout"] == *key)
-                .unwrap_or(0),
+                .unwrap_or(2),
         }
     }
 
@@ -31,7 +31,7 @@ impl Display {
         let data = serde_json::json!({
             "position": if self.left { "left" } else { "right" },
             "panel": (["inline", "stacked", "rings"][self.panel]),
-            "layout": (["auto", "list", "meters", "columns"][self.layout]),
+            "layout": (["auto", "list", "meters", "columns", "cards"][self.layout]),
         });
         crate::common::atomic(
             &dir.join("display.json"),
@@ -50,16 +50,29 @@ fn period(data: &Value, minutes: u64) -> Option<&Value> {
         .find(|row| row["minutes"].as_u64() == Some(minutes))
 }
 
-pub(super) fn percentages(data: &Value, now: f64) -> [Option<f64>; 2] {
-    PERIODS.map(|(minutes, _)| {
-        let row = period(data, minutes)?;
-        reading(row, data, now)?;
-        row["percent"].as_f64()
-    })
+#[derive(Debug, PartialEq)]
+pub(super) struct PanelService {
+    pub values: [Option<f64>; 2],
+    pub stale: [bool; 2],
+    pub flags: String,
 }
 
-pub(super) fn model_flags(data: &Value, now: f64) -> String {
-    let Some(weekly) = percentages(data, now)[1] else {
+impl PanelService {
+    pub fn new(data: &Value, now: f64) -> Self {
+        let periods = PERIODS.map(|(minutes, _)| period(data, minutes));
+        let values = periods.map(|row| available_percent(row?, now));
+        Self {
+            values,
+            stale: std::array::from_fn(|index| {
+                values[index].is_some() && periods[index].is_some_and(|row| stale(row, data, now))
+            }),
+            flags: model_flags(data, now, values[1]),
+        }
+    }
+}
+
+fn model_flags(data: &Value, now: f64, weekly: Option<f64>) -> String {
+    let Some(weekly) = weekly else {
         return String::new();
     };
     data["models"]
@@ -71,126 +84,180 @@ pub(super) fn model_flags(data: &Value, now: f64) -> String {
                 && row["percent"]
                     .as_f64()
                     .is_some_and(|percent| percent > weekly)
-                && reading(row, data, now).is_some()
+                && available_percent(row, now).is_some()
         })
         .filter_map(|row| row["name"].as_str()?.chars().next())
         .take(4)
+        .flat_map(char::to_uppercase)
         .collect()
 }
 
-pub(super) fn amounts(data: &Value, now: f64) -> String {
-    PERIODS
-        .into_iter()
-        .map(|(period, label)| {
-            let value = self::period(data, period)
-                .and_then(|row| reading(row, data, now))
-                .unwrap_or_else(|| "—".into());
-            format!("{label} {value}")
-        })
-        .collect::<Vec<_>>()
-        .join("  ")
-}
-
-pub(super) fn summary(data: &Value, now: f64) -> String {
-    PERIODS
-        .into_iter()
-        .map(|(minutes, _)| {
-            period(data, minutes)
-                .and_then(|row| reading(row, data, now))
-                .unwrap_or_else(|| "—".into())
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
-pub(super) fn meters(data: &Value, now: f64) -> Vec<String> {
-    PERIODS
-        .into_iter()
-        .filter_map(|(minutes, label)| {
-            let row = period(data, minutes)?;
-            let text = reading(row, data, now)?;
-            let filled = (row["percent"].as_f64()?.clamp(0.0, 100.0) / 10.0).round() as usize;
-            Some(format!(
-                "{label}  {}{}  {text}",
-                "━".repeat(filled),
-                "─".repeat(10 - filled)
-            ))
-        })
-        .collect()
-}
-
-fn reading(row: &Value, data: &Value, now: f64) -> Option<String> {
+fn available_percent(row: &Value, now: f64) -> Option<f64> {
     if row["resets"].as_f64().is_some_and(|reset| reset <= now) {
         return None;
     }
-    let percent = row["percent"].as_f64()?;
-    let mut text = if percent > 0.0 && percent < 0.1 {
+    row["percent"].as_f64()
+}
+
+pub(super) fn percent_text(percent: f64) -> String {
+    if percent > 0.0 && percent < 0.1 {
         "<0.1%".into()
     } else {
         format!("{}%", (percent * 10.0).round() / 10.0)
-    };
-    if row["received"]
+    }
+}
+
+fn stale(row: &Value, data: &Value, now: f64) -> bool {
+    row["received"]
         .as_f64()
         .or_else(|| data["received"].as_f64())
         .is_some_and(|at| now - at >= 1800.0)
-    {
+}
+
+fn reading(row: &Value, data: &Value, now: f64) -> Option<String> {
+    let mut text = percent_text(available_percent(row, now)?);
+    if stale(row, data, now) {
         text.push('*');
     }
     Some(text)
 }
 
-pub(super) fn details(name: &str, data: &Value, now: f64) -> Vec<String> {
-    let mut rows = vec![format!("{name}  {}", amounts(data, now))];
-    let status = match data["status"].as_str() {
-        None | Some("loading") => "조회 중",
-        Some("waiting") => "첫 Claude Code 응답 대기",
-        Some("unavailable") => "한도 정보 미제공",
-        Some("login") => "로그인 필요",
-        Some("missing") => "CLI 미설치",
-        Some("timeout") => "조회 시간 초과",
-        Some("ok")
-            if data["windows"].as_array().is_some_and(|items| {
-                !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|item| item["resets"].as_f64().is_some_and(|at| at <= now))
-            }) =>
+pub(super) const SERVICES: [(&str, &str); 2] = [("claude", "Claude"), ("codex", "Codex")];
+
+#[derive(Debug, PartialEq)]
+pub(super) struct DetailRow {
+    pub name: String,
+    pub amount: String,
+    pub value: Option<f64>,
+    pub note: String,
+    pub model: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct DetailService {
+    pub name: &'static str,
+    pub status: String,
+    pub rows: Vec<DetailRow>,
+    pub periods: [Option<f64>; 2],
+    pub stale: bool,
+}
+
+pub(super) fn local_label(at: f64, now: f64) -> Option<String> {
+    let at = local_datetime(at as i64)?;
+    let today = local_datetime(now as i64).is_some_and(|now| at.date() == now.date());
+    Some(if today {
+        format!("오늘 {}", at.format("%H:%M"))
+    } else {
+        at.format("%m/%d %H:%M").to_string()
+    })
+}
+
+fn duration(minutes: u64) -> String {
+    match minutes {
+        10080 => "7일".into(),
+        minutes if minutes.is_multiple_of(1440) => format!("{}일", minutes / 1440),
+        minutes if minutes.is_multiple_of(60) => format!("{}시간", minutes / 60),
+        minutes => format!("{minutes}분"),
+    }
+}
+
+impl DetailService {
+    pub fn new(name: &'static str, data: &Value, now: f64) -> Self {
+        let windows = data["windows"].as_array().map_or(&[][..], Vec::as_slice);
+        let models = data["models"].as_array().map_or(&[][..], Vec::as_slice);
+        let valid: Vec<_> = windows
+            .iter()
+            .filter(|row| available_percent(row, now).is_some())
+            .collect();
+        let stale_count = valid.iter().filter(|row| stale(row, data, now)).count();
+        let state = match data["status"].as_str() {
+            None | Some("loading") => "조회 중",
+            Some("waiting") => "첫 Claude Code 응답 대기",
+            Some("ok") if windows.is_empty() => "한도 정보 미제공",
+            Some("ok") if valid.is_empty() => "초기화 후 새 값 대기",
+            Some("ok") if stale_count == valid.len() => "오래된 기록",
+            Some("ok") if stale_count != 0 => "일부 오래된 기록",
+            Some("ok") => "정상",
+            Some("unavailable") => "한도 정보 미제공",
+            Some("login") => "로그인 필요",
+            Some("missing") => "CLI 미설치",
+            Some("timeout") => "조회 시간 초과",
+            _ => "조회 실패",
+        };
+        let status = data["received"]
+            .as_f64()
+            .and_then(|at| local_label(at, now))
+            .map_or_else(|| state.into(), |at| format!("{state} · {at} 수신"));
+        let mut minutes = PERIODS.map(|(minutes, _)| minutes).to_vec();
+        for extra in windows
+            .iter()
+            .chain(models)
+            .filter_map(|row| row["minutes"].as_u64())
         {
-            "초기화 후 새 값 대기"
+            if !minutes.contains(&extra) {
+                minutes.push(extra);
+            }
         }
-        Some("ok") => "",
-        _ => "조회 실패",
-    };
-    if !status.is_empty() {
-        rows.push(status.into());
-    }
-    let resets = PERIODS
-        .into_iter()
-        .filter_map(|(minutes, label)| {
-            let row = data["windows"]
-                .as_array()?
-                .iter()
-                .find(|row| row["minutes"].as_u64() == Some(minutes))?;
-            let at = row["resets"].as_f64().filter(|at| *at > now)?;
-            let at = local_datetime(at as i64)?;
-            Some(format!("{label} {}", at.format("%m/%d %H:%M")))
-        })
-        .collect::<Vec<_>>();
-    if !resets.is_empty() {
-        rows.push(format!("초기화  {}", resets.join("  ")));
-    }
-    for model in data["models"].as_array().into_iter().flatten() {
-        if let (Some(name), Some(percent)) = (model["name"].as_str(), reading(model, data, now)) {
-            rows.push(format!("{name}  {percent}"));
+        let reset = |row: &Value| {
+            row["resets"]
+                .as_f64()
+                .and_then(|at| local_label(at, now))
+                .map_or_else(|| "초기화 —".into(), |at| format!("{at} 초기화"))
+        };
+        let mut rows = Vec::new();
+        for minutes in minutes {
+            let base = period(data, minutes).unwrap_or(&Value::Null);
+            let value = available_percent(base, now);
+            rows.push(DetailRow {
+                name: duration(minutes),
+                amount: reading(base, data, now).unwrap_or_else(|| "—".into()),
+                value,
+                note: if value.is_some() {
+                    reset(base)
+                } else if base["resets"].as_f64().is_some_and(|at| at <= now) {
+                    "초기화 후 새 값 대기".into()
+                } else if windows.is_empty() {
+                    "—".into()
+                } else {
+                    "한도 미제공".into()
+                },
+                model: false,
+            });
+            for model in models.iter().filter(|row| row["minutes"] == minutes) {
+                let (Some(name), Some(value), Some(amount)) = (
+                    model["name"].as_str(),
+                    available_percent(model, now),
+                    reading(model, data, now),
+                ) else {
+                    continue;
+                };
+                let note = match (
+                    model["share"].as_f64(),
+                    base["resets"].as_f64(),
+                    model["resets"].as_f64(),
+                ) {
+                    (Some(share), Some(base), Some(model)) if (base - model).abs() < 60.0 => {
+                        format!("{} 한도의 {}", duration(minutes), percent_text(share))
+                    }
+                    _ => reset(model),
+                };
+                rows.push(DetailRow {
+                    name: name.into(),
+                    amount,
+                    value: Some(value),
+                    note,
+                    model: true,
+                });
+            }
+        }
+        Self {
+            name,
+            status,
+            rows,
+            stale: stale_count != 0,
+            periods: PERIODS.map(|(minutes, _)| available_percent(period(data, minutes)?, now)),
         }
     }
-    if rows
-        .iter()
-        .any(|row| row.ends_with('*') || row.contains("*  "))
-    {
-        rows.push("* 오래된 기록".into());
-    }
-    rows
 }
 
 pub(super) fn schedule(state: &Value, name: &str) -> Vec<String> {
@@ -241,6 +308,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn taskbar_defaults_to_inline_and_preserves_a_saved_style() {
+        assert_eq!(Display::load(&Value::Null).panel, 0);
+        assert_eq!(Display::load(&Value::Null).layout, 2);
+        assert_eq!(Display::load(&json!({"layout": "cards"})).layout, 4);
+        assert_eq!(Display::load(&json!({"panel": "stacked"})).panel, 1);
+        assert_eq!(Display::load(&json!({"panel": "rings"})).panel, 2);
+    }
+
+    #[test]
     fn taskbar_and_details_keep_periods_and_exclude_expired_values() {
         let data = json!({
             "status": "ok", "received": 1000,
@@ -248,21 +324,28 @@ mod tests {
                 {"minutes": 300, "percent": 88, "resets": 2700},
                 {"minutes": 10080, "percent": 0.01, "received": 1100}
             ],
-            "models": [{"name": "Fable", "percent": 20, "resets": 4000}]
+            "models": [{"name": "Fable", "minutes": 10080, "percent": 20, "resets": 4000}]
         });
-        assert_eq!(amounts(&data, 2800.0), "5시간 —  7일 <0.1%");
         assert_eq!(
-            details("Claude", &data, 2900.0),
-            [
-                "Claude  5시간 —  7일 <0.1%*",
-                "Fable  20%*",
-                "* 오래된 기록"
-            ]
+            PanelService::new(&data, 2900.0),
+            PanelService {
+                values: [None, Some(0.01)],
+                stale: [false, true],
+                flags: "F".into(),
+            }
         );
+        assert!(PanelService::new(&data, 4000.0).flags.is_empty());
+        let detail = DetailService::new("Claude", &data, 2900.0);
+        assert_eq!(detail.periods, [None, Some(0.01)]);
+        assert_eq!(detail.rows[0].note, "초기화 후 새 값 대기");
+        assert_eq!(detail.rows[1].amount, "<0.1%*");
+        assert_eq!(detail.rows[2].amount, "20%*");
+        assert!(detail.rows[2].model);
         assert!(
-            !details("Claude", &data, 4000.0)
+            !DetailService::new("Claude", &data, 4000.0)
+                .rows
                 .iter()
-                .any(|line| line.contains("Fable"))
+                .any(|row| row.model)
         );
     }
 }

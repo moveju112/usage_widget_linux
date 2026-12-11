@@ -42,7 +42,10 @@ export function present(data, now, service) {
 }
 
 export const panelStyles = {inline: '1안 · 한 줄형', stacked: '2안 · 두 줄형', rings: '3안 · 이중 링형'};
-export const detailStyles = {auto: '패널 방식에 맞춤', list: '목록형', meters: '서비스별 게이지', columns: '나란히 비교'};
+export const detailStyles = {
+    auto: '패널 방식에 맞춤', list: '목록형', meters: '1안 · 서비스별 게이지',
+    columns: '나란히 비교', cards: '3안 · 이중 링 카드',
+};
 export const panelPeriods = [300, 10080];
 
 export function periodLabel(minutes) {

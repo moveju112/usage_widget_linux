@@ -6,7 +6,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {modelReadings, modelText, panelPeriods, periodLabel, present, reading} from './display.js';
-import {box, label, localTime, modelNote, panelService, setBoxVertical, usageMeters, usageTable} from './usageView.js';
+import {box, label, localTime, modelNote, panelService, setBoxVertical, usageCards, usageMeters, usageTable} from './usageView.js';
 
 import {Updates} from './updates.js';
 import {actionPath, textState} from './settings.js';
@@ -254,7 +254,7 @@ export class Panel {
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         const monitor = Main.layoutManager.findMonitorForActor(this._button) ?? Main.layoutManager.primaryMonitor;
         const screenWidth = monitor ? monitor.width / scale : 800;
-        const narrow = screenWidth < (layout === 'meters' ? 500 : 530);
+        const narrow = screenWidth < (layout === 'meters' || layout === 'cards' ? 500 : 530);
         const meterContentWidth = Math.max(0, Math.min(438, screenWidth - 60));
         const cross = vertical ? this._button.width : this._button.height;
         const thickness = Math.round((cross > 0 ? cross : Main.panel.height || 32 * scale) / scale);
@@ -279,6 +279,8 @@ export class Panel {
         const standard = views.every(v => v.windows.every(w => panelPeriods.includes(w.minutes)));
         if (layout === 'meters') {
             this._body = usageMeters(views, names, this._icons, narrow, meterContentWidth);
+        } else if (layout === 'cards') {
+            this._body = usageCards(views, names, this._icons, narrow, meterContentWidth);
         } else if (layout === 'auto' && !narrow && (standard || mode === 'stacked')) {
             this._body = usageTable(views, names, this._icons, mode);
         } else {

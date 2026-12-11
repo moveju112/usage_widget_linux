@@ -52,3 +52,13 @@
 .aut-stale-clock { color: white; background-color: #3b3b40; border-radius: 10px; }
 .aut-table .aut-service, .aut-table .aut-cell, .aut-table .aut-period-title { padding: 4px 9px; }
 .aut-cell { spacing: 2px; }
+.aut-cards { spacing: 10px; }
+.aut-card {
+    spacing: 3px;
+    padding: 12px;
+    border: 1px solid rgba(160,160,160,0.28);
+    border-radius: 12px;
+    background-color: rgba(128,128,128,0.12);
+}
+.aut-card-line { padding-top: 3px; spacing: 4px; }
+.aut-card .aut-rule { margin-top: 5px; }

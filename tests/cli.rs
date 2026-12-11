@@ -359,7 +359,7 @@ fn github_release_update_and_recovery() {
         "tag_name":format!("v{version}"), "draft":false, "prerelease":false,
         "assets":[{"name":asset_name, "state":"uploaded", "size":binary.len(),
             "digest":digest,
-            "browser_download_url":format!("https://github.com/moveju112/usage_widget_linux/releases/download/v{version}/{asset_name}")}]
+            "browser_download_url":format!("https://github.com/moveju112/usage_widget_ver2/releases/download/v{version}/{asset_name}")}]
     });
     let publish = |v: &Value| fs::write(u.path("index"), serde_json::to_vec(v).unwrap()).unwrap();
     let invoke = |action: &str| u.command(BIN).args([action, "--json"]).output().unwrap();
@@ -377,11 +377,11 @@ fn github_release_update_and_recovery() {
         r#"
         while [ "$1" != "--output" ]; do shift; done
         case "$3" in
-            https://api.github.com/repos/moveju112/usage_widget_linux/releases/latest)
+            https://api.github.com/repos/moveju112/usage_widget_ver2/releases/latest)
                 if test -e "$HOME/../timeout"; then exit 28; fi
                 if ! test -f "$HOME/../index"; then printf '404'; exit; fi
                 cp "$HOME/../index" "$2";;
-            https://github.com/moveju112/usage_widget_linux/releases/download/*)
+            https://github.com/moveju112/usage_widget_ver2/releases/download/*)
                 cp "$HOME/../asset" "$2" || exit 1;;
             *) exit 1;;
         esac
@@ -480,7 +480,7 @@ fn github_release_update_and_recovery() {
     let mut next_release = release.clone();
     next_release["tag_name"] = format!("v{next}").into();
     next_release["assets"][0]["browser_download_url"] = format!(
-        "https://github.com/moveju112/usage_widget_linux/releases/download/v{next}/{asset_name}"
+        "https://github.com/moveju112/usage_widget_ver2/releases/download/v{next}/{asset_name}"
     )
     .into();
     publish(&next_release);

@@ -1,3 +1,4 @@
+mod panel;
 mod preferences;
 pub(crate) mod startup;
 pub(crate) mod updates;
@@ -40,6 +41,8 @@ use windows_sys::{
 const TITLE: *const u16 = w!("AI Usage Tray");
 const CLASS: *const u16 = w!("AIUsageTrayWidget");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
+const POPUP_REFRESH: u32 = WM_APP + 2;
+const POPUP_SETTINGS: u32 = WM_APP + 3;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const ACTION_REFRESH: u32 = 1;
 const ACTION_WIDGET: u32 = 2;
@@ -55,7 +58,7 @@ const ACTION_EVENT_PATH: u32 = 11;
 const ACTION_POSITION: u32 = 12;
 const ACTION_PANEL: u32 = 14;
 const ACTION_LAYOUT: u32 = 17;
-const LAST_DISPLAY_ACTION: u32 = ACTION_LAYOUT + 3;
+const LAST_DISPLAY_ACTION: u32 = ACTION_LAYOUT + 4;
 
 struct App {
     input: mpsc::Sender<Event>,
@@ -63,7 +66,8 @@ struct App {
     state: Value,
     taskbar_created: u32,
     widget: bool,
-    lines: [String; 2],
+    popup: Option<panel::popup::Popup>,
+    panel: Option<panel::Panel>,
     tray_registered: bool,
     updates: updates::Updates,
     restart: bool,
@@ -128,7 +132,7 @@ fn scale(window: HWND, value: i32) -> i32 {
     value * if dpi == 0 { 96 } else { dpi as i32 } / 96
 }
 
-fn taskbar_slot(display: &view::Display) -> Option<(HWND, RECT)> {
+fn taskbar_slot(window: HWND, app: &App) -> Option<(HWND, RECT)> {
     let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), null()) };
     let bounds = rect(bar)?;
     let notify = rect(unsafe { FindWindowExW(bar, null_mut(), w!("TrayNotifyWnd"), null()) })?;
@@ -149,23 +153,33 @@ fn taskbar_slot(display: &view::Display) -> Option<(HWND, RECT)> {
     {
         return None;
     }
-    let width = scale(bar, if display.panel == 0 { 292 } else { 194 });
-    let height = scale(bar, 34);
     let bar_height = bounds.bottom - bounds.top;
+    if bar_height < scale(bar, 22)
+        || bounds.top < info.rcMonitor.top
+        || bounds.bottom > info.rcMonitor.bottom
+        || bounds.right - bounds.left < bar_height
+    {
+        return None;
+    }
+    let height = bar_height.min(scale(bar, 44));
+    let dpi = unsafe { GetDpiForWindow(bar) };
+    let now = now();
+    let services = ["claude", "codex"].map(|key| view::PanelService::new(&app.state[key], now));
+    let width = app.panel.as_ref()?.update(
+        window,
+        services,
+        app.display.panel,
+        if dpi == 0 { 96 } else { dpi },
+        height,
+    )?;
     let right = notify.left - scale(bar, 8);
-    let left = if display.left {
+    let left = if app.display.left {
         bounds.left + scale(bar, 54)
     } else {
         right - width
     };
     let top = bounds.top + (bar_height - height) / 2;
-    if left < bounds.left
-        || left + width > right
-        || bar_height < height
-        || bounds.top < info.rcMonitor.top
-        || bounds.bottom > info.rcMonitor.bottom
-        || bounds.right - bounds.left < bar_height
-    {
+    if left < bounds.left || left + width > right {
         return None;
     }
     Some((
@@ -179,8 +193,8 @@ fn taskbar_slot(display: &view::Display) -> Option<(HWND, RECT)> {
     ))
 }
 
-fn position_widget(window: HWND, enabled: bool, display: &view::Display) {
-    let Some((bar, slot)) = enabled.then(|| taskbar_slot(display)).flatten() else {
+fn position_widget(window: HWND, app: &App) {
+    let Some((bar, slot)) = app.widget.then(|| taskbar_slot(window, app)).flatten() else {
         if unsafe { IsWindowVisible(window) } != 0 {
             unsafe { ShowWindow(window, SW_HIDE) };
         }
@@ -211,128 +225,6 @@ fn position_widget(window: HWND, enabled: bool, display: &view::Display) {
     }
 }
 
-fn paint(window: HWND, app: &App) {
-    let mut ps = PAINTSTRUCT::default();
-    let dc = unsafe { BeginPaint(window, &mut ps) };
-    let mut area = RECT::default();
-    unsafe {
-        GetClientRect(window, &mut area);
-        FillRect(dc, &area, GetSysColorBrush(COLOR_BTNFACE));
-        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
-        SetBkMode(dc, TRANSPARENT as i32);
-        let font = CreateFontW(
-            -scale(window, 12),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            0,
-            0,
-            w!("Segoe UI"),
-        );
-        let previous = if font.is_null() {
-            null_mut()
-        } else {
-            SelectObject(dc, font)
-        };
-        let single = app.display.panel == 0;
-        let row_height = if single { area.bottom } else { area.bottom / 2 };
-        let inline = app.lines.join("   ");
-        let lines: &[String] = if single {
-            std::slice::from_ref(&inline)
-        } else {
-            &app.lines
-        };
-        for (index, line) in lines.iter().enumerate() {
-            let top = index as i32 * row_height;
-            let ring = app.display.panel == 2;
-            if ring {
-                let key = if index == 0 { "claude" } else { "codex" };
-                rings(
-                    dc,
-                    window,
-                    top + row_height / 2,
-                    view::percentages(&app.state[key], now()),
-                );
-            }
-            let mut row = RECT {
-                left: scale(window, if ring { 26 } else { 6 }),
-                right: area.right - scale(window, 6),
-                top,
-                bottom: top + row_height,
-            };
-            DrawTextW(
-                dc,
-                wide(line).as_ptr(),
-                -1,
-                &mut row,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-        }
-        if !font.is_null() {
-            SelectObject(dc, previous);
-            DeleteObject(font);
-        }
-        EndPaint(window, &ps);
-    }
-}
-
-fn rings(dc: HDC, window: HWND, center_y: i32, percentages: [Option<f64>; 2]) {
-    let center_x = scale(window, 13);
-    unsafe {
-        let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        for (radius, percent) in [7, 4].into_iter().zip(percentages) {
-            let radius = scale(window, radius);
-            let left = center_x - radius;
-            let top = center_y - radius;
-            let right = center_x + radius + 1;
-            let bottom = center_y + radius + 1;
-            let base = CreatePen(
-                if percent.is_some() { PS_SOLID } else { PS_DOT },
-                1,
-                GetSysColor(COLOR_GRAYTEXT),
-            );
-            if base.is_null() {
-                continue;
-            }
-            let previous = SelectObject(dc, base);
-            Ellipse(dc, left, top, right, bottom);
-            let stroke = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNTEXT));
-            if let Some(percent) = percent.filter(|percent| *percent > 0.0 && !stroke.is_null()) {
-                SelectObject(dc, stroke);
-                if percent >= 100.0 {
-                    Ellipse(dc, left, top, right, bottom);
-                } else {
-                    let angle = std::f64::consts::TAU * percent / 100.0;
-                    Arc(
-                        dc,
-                        left,
-                        top,
-                        right,
-                        bottom,
-                        center_x + (angle.sin() * f64::from(radius)).round() as i32,
-                        center_y - (angle.cos() * f64::from(radius)).round() as i32,
-                        center_x,
-                        top,
-                    );
-                }
-            }
-            SelectObject(dc, previous);
-            DeleteObject(base);
-            if !stroke.is_null() {
-                DeleteObject(stroke);
-            }
-        }
-        SelectObject(dc, brush);
-    }
-}
-
 struct Menu {
     state: Value,
     widget: bool,
@@ -358,61 +250,7 @@ fn show_menu(window: HWND, info: &Menu, point: POINT) -> u32 {
         let text = wide(&text.replace('&', "&&"));
         unsafe { AppendMenuW(menu, flags, id as usize, text.as_ptr()) };
     };
-    let now = now();
-    let layout = match (info.display.layout, info.display.panel) {
-        (0, 2) => 2,
-        (0, _) => 1,
-        (layout, _) => layout,
-    };
-    if layout == 3 {
-        append(MF_STRING | MF_DISABLED, 0, "Claude Code\tCodex");
-        append(
-            MF_STRING | MF_DISABLED,
-            0,
-            &format!(
-                "{}\t{}",
-                view::amounts(&info.state["claude"], now),
-                view::amounts(&info.state["codex"], now)
-            ),
-        );
-    }
-    for (key, name) in [("claude", "Claude Code"), ("codex", "Codex")] {
-        let details = view::details(name, &info.state[key], now);
-        if layout == 3 {
-            submenu(
-                menu,
-                name,
-                details
-                    .iter()
-                    .map(|text| (MF_STRING | MF_DISABLED, 0, text.as_str())),
-            );
-        } else {
-            for (index, line) in details.iter().enumerate() {
-                append(
-                    MF_STRING | MF_DISABLED,
-                    0,
-                    if index == 0 && layout == 2 {
-                        name
-                    } else {
-                        line
-                    },
-                );
-                if index == 0 && layout == 2 {
-                    for meter in view::meters(&info.state[key], now) {
-                        append(MF_STRING | MF_DISABLED, 0, &meter);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(notice) = info.state["notice"]
-        .as_str()
-        .filter(|notice| !notice.is_empty())
-    {
-        append(MF_STRING | MF_DISABLED, 0, notice);
-    }
     let check = |status| MF_STRING | if status { MF_CHECKED } else { MF_UNCHECKED };
-    append(MF_SEPARATOR, 0, "");
     append(MF_STRING, ACTION_REFRESH, "지금 새로고침");
     append(MF_STRING, ACTION_EVENT_PATH, "Claude 사용량 파일 또는 폴더");
     for (provider, action) in [
@@ -449,8 +287,9 @@ fn show_menu(window: HWND, info: &Menu, point: POINT) -> u32 {
             &[
                 "패널 방식에 맞춤",
                 "목록형",
-                "서비스별 게이지",
+                "1안 · 서비스별 게이지",
                 "나란히 비교",
+                "3안 · 이중 링 카드",
             ][..],
         ),
     ] {
@@ -562,7 +401,7 @@ fn handle_menu(window: HWND, app: &RefCell<App>, mut point: POINT) {
                 .and_then(|()| atomic(&path, if widget { b"false" } else { b"true" }, 0o600))
                 .map(|()| {
                     app.borrow_mut().widget = !widget;
-                    position_widget(window, !widget, &info.display);
+                    position_widget(window, &app.borrow());
                 })
         }
         ACTION_STARTUP => startup::toggle(),
@@ -592,8 +431,7 @@ fn handle_menu(window: HWND, app: &RefCell<App>, mut point: POINT) {
             }
             display.save().map(|()| {
                 app.borrow_mut().display = display;
-                position_widget(window, info.widget, &display);
-                unsafe { InvalidateRect(window, null(), 0) };
+                position_widget(window, &app.borrow());
             })
         }
         ACTION_QUIT => {
@@ -616,6 +454,42 @@ fn point(bits: usize) -> POINT {
     }
 }
 
+fn open_details(window: HWND, app: &RefCell<App>, cursor: POINT, tray: bool, keyboard: bool) {
+    let opened = {
+        let app = app.borrow();
+        if app.editing || app.restart_ready.is_some() {
+            return;
+        }
+        let anchor = if tray {
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: window,
+                uID: 1,
+                ..Default::default()
+            };
+            let mut anchor = RECT::default();
+            (unsafe { Shell_NotifyIconGetRect(&id, &mut anchor) } == 0
+                && anchor.right > anchor.left
+                && anchor.bottom > anchor.top)
+                .then_some(anchor)
+        } else {
+            rect(window)
+        };
+        let anchor = anchor.unwrap_or(RECT {
+            left: cursor.x,
+            right: cursor.x,
+            top: cursor.y,
+            bottom: cursor.y,
+        });
+        app.popup
+            .as_ref()
+            .is_some_and(|popup| popup.toggle(anchor, &app.state, app.display, keyboard))
+    };
+    if !opened {
+        handle_menu(window, app, cursor);
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -633,28 +507,11 @@ unsafe extern "system" fn window_proc(
     }
     match message {
         WM_TIMER => {
-            let (widget, display, changed, registered, restart) = {
+            let (registered, restart) = {
                 let mut app = app.borrow_mut();
                 if let Some(state) = app.snapshots.try_iter().last() {
                     app.state = state;
                 }
-                let now = now();
-                let lines = [("claude", "Claude"), ("codex", "Codex")].map(|(key, name)| {
-                    let data = &app.state[key];
-                    let amounts = if app.display.panel == 2 {
-                        view::summary(data, now)
-                    } else {
-                        view::amounts(data, now)
-                    };
-                    let models = view::model_flags(data, now);
-                    if models.is_empty() {
-                        format!("{name}  {amounts}")
-                    } else {
-                        format!("{name}  {amounts}  {models}")
-                    }
-                });
-                let changed = app.lines != lines;
-                app.lines = lines;
                 app.restart |= app.updates.poll();
                 if app.restart
                     && app.restart_ready.is_none()
@@ -669,13 +526,7 @@ unsafe extern "system" fn window_proc(
                 let restart = app.restart_ready.as_ref().is_some_and(|ready| {
                     !matches!(ready.try_recv(), Err(mpsc::TryRecvError::Empty))
                 });
-                (
-                    app.widget,
-                    app.display,
-                    changed,
-                    app.tray_registered,
-                    restart,
-                )
+                (app.tray_registered, restart)
             };
             if restart {
                 unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
@@ -685,23 +536,55 @@ unsafe extern "system" fn window_proc(
                 let registered = register_tray(window);
                 app.borrow_mut().tray_registered = registered;
             }
-            position_widget(window, widget, &display);
-            if changed {
-                unsafe { InvalidateRect(window, null(), 0) };
+            let app = app.borrow();
+            position_widget(window, &app);
+            if let Some(popup) = &app.popup {
+                popup.sync(&app.state, app.display);
             }
         }
-        WM_PAINT => paint(window, &app.borrow()),
+        POPUP_REFRESH => {
+            let _ = app.borrow().input.send(Event::Refresh);
+        }
+        POPUP_SETTINGS => handle_menu(window, app, point(wparam)),
         TRAY_MESSAGE => match (lparam as u32) & 0xffff {
-            NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => handle_menu(window, app, point(wparam)),
+            NIN_SELECT | NIN_KEYSELECT => open_details(
+                window,
+                app,
+                point(wparam),
+                true,
+                lparam as u16 == NIN_KEYSELECT as u16,
+            ),
+            WM_CONTEXTMENU => {
+                if let Some(popup) = &app.borrow().popup {
+                    popup.hide();
+                }
+                handle_menu(window, app, point(wparam));
+            }
             WM_LBUTTONUP | WM_RBUTTONUP if (lparam as u32) >> 16 == 0 => {
-                handle_menu(window, app, point(usize::MAX));
+                let mut cursor = POINT::default();
+                unsafe { GetCursorPos(&mut cursor) };
+                if lparam as u32 == WM_LBUTTONUP {
+                    open_details(window, app, cursor, true, false);
+                } else {
+                    if let Some(popup) = &app.borrow().popup {
+                        popup.hide();
+                    }
+                    handle_menu(window, app, cursor);
+                }
             }
             _ => {}
         },
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            let mut point = POINT::default();
-            if unsafe { GetCursorPos(&mut point) } != 0 {
-                handle_menu(window, app, point);
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) } != 0 {
+                if message == WM_LBUTTONUP {
+                    open_details(window, app, cursor, false, false);
+                } else {
+                    if let Some(popup) = &app.borrow().popup {
+                        popup.hide();
+                    }
+                    handle_menu(window, app, cursor);
+                }
             }
         }
         WM_DESTROY => unsafe {
@@ -739,7 +622,7 @@ fn show(paths: Paths) -> io::Result<bool> {
     }
     let window = unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             CLASS,
             TITLE,
             WS_POPUP,
@@ -758,6 +641,10 @@ fn show(paths: Paths) -> io::Result<bool> {
     }
     let (input, events) = mpsc::channel();
     let (send, snapshots) = mpsc::channel();
+    let panel = panel::Panel::new();
+    let popup = panel
+        .as_ref()
+        .and_then(|_| panel::popup::Popup::new(window));
     let app = RefCell::new(App {
         input: input.clone(),
         snapshots,
@@ -766,7 +653,8 @@ fn show(paths: Paths) -> io::Result<bool> {
         widget: json_file(&widget_setting())
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
-        lines: Default::default(),
+        popup,
+        panel,
         tray_registered: register_tray(window),
         updates: updates::Updates::new(),
         restart: false,
@@ -793,10 +681,19 @@ fn show(paths: Paths) -> io::Result<bool> {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
             0 => break Ok(()),
             -1 => break Err(io::Error::last_os_error()),
-            _ => unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            },
+            _ => {
+                if !app
+                    .borrow()
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.key(&message))
+                {
+                    unsafe {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
         }
     };
     unsafe {

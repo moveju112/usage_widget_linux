@@ -65,7 +65,7 @@ function staleClock(size) {
         x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.END});
 }
 
-function rings(gicon, key, view, size) {
+function rings(gicon, key, view, size, card = false) {
     const group = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: center, x_align: center,
         style: 'width: ' + size + 'px; height: ' + size + 'px;'});
     const area = new St.DrawingArea({x_expand: true, y_expand: true});
@@ -81,6 +81,7 @@ function rings(gicon, key, view, size) {
             const fg = widget.get_theme_node().get_foreground_color();
             const ink = [fg.red / 255, fg.green / 255, fg.blue / 255];
             const teal = fg.green > 140 ? [0.51, 0.86, 0.79] : [0.03, 0.44, 0.38];
+            const service = key === 'claude' ? [0.86, 0.58, 0.46] : [0.68, 0.79, 0.92];
             for (const [i, value] of values.entries()) {
                 const radius = i === 0 ? 20 : 15.5;
                 const start = -Math.PI / 2;
@@ -93,7 +94,7 @@ function rings(gicon, key, view, size) {
                 if (value !== null && value > 0) {
                     cr.setDash([], 0);
                     cr.setLineCap(Cairo.LineCap.ROUND);
-                    cr.setSourceRGBA(...(i === 0 ? ink : teal), 1);
+                    cr.setSourceRGBA(...(i === 0 ? card ? service : ink : teal), 1);
                     cr.arc(0, 0, radius, start, start + Math.PI * 2 * value / 100);
                     cr.stroke();
                 }
@@ -258,6 +259,47 @@ export function usageMeters(views, services, icons, narrow, contentWidth) {
         if (notes.length) fullRow(label(notes.join(' · '), 'aut-meta aut-meter-note'));
     }
     return table;
+}
+
+export function usageCards(views, services, icons, narrow, contentWidth) {
+    const cards = box(narrow, 'aut-cards');
+    cards.width = contentWidth;
+    for (const [index, view] of views.entries()) {
+        const key = services[index][0];
+        const card = box(true, 'aut-card');
+        card.width = Math.max(0, narrow ? contentWidth : (contentWidth - 10) / 2);
+        cards.add_child(card);
+        const title = box(false, 'aut-service');
+        title.add_child(brand(icons[key], key, 19));
+        title.add_child(label(view.name, 'aut-name'));
+        card.add_child(title);
+        const received = view.received == null ? '' : ' · ' + localTime(view.received) + ' 수신';
+        card.add_child(label(view.status + received, view.stale ? 'aut-meta aut-stale-text' : 'aut-meta'));
+        card.add_child(rings(icons[key], key, view, 72, true));
+        const addReading = (name, text, note) => {
+            const row = box(false, 'aut-card-line');
+            const title = label(name, 'aut-period');
+            title.x_expand = true;
+            row.add_child(title);
+            row.add_child(label(text, 'aut-amount'));
+            card.add_child(row);
+            card.add_child(label(note, 'aut-meta'));
+        };
+        const periods = new Set([...panelPeriods, ...view.windows.map(w => w.minutes), ...view.models.map(w => w.minutes)]);
+        for (const minutes of periods) {
+            const r = reading(view, minutes);
+            const reset = r.expired ? '초기화 후 새 값 대기' :
+                r.resets != null ? localTime(r.resets) + ' 초기화' :
+                    r.value == null ? '한도 미제공' : '초기화 —';
+            addReading(periodLabel(minutes), r.text, reset);
+            const models = modelReadings(view, minutes);
+            if (models.length)
+                card.add_child(new St.Widget({style_class: 'aut-rule'}));
+            for (const model of models)
+                addReading(model.name, modelText(model), modelNote(view, model));
+        }
+    }
+    return cards;
 }
 
 export function usageTable(views, services, icons, mode) {

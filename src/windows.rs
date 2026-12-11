@@ -41,10 +41,8 @@ use windows_sys::{
 const TITLE: *const u16 = w!("AI Usage Tray");
 const CLASS: *const u16 = w!("AIUsageTrayWidget");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
-const POPUP_REFRESH: u32 = WM_APP + 2;
 const POPUP_SETTINGS: u32 = WM_APP + 3;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
-const ACTION_REFRESH: u32 = 1;
 const ACTION_WIDGET: u32 = 2;
 const ACTION_STARTUP: u32 = 3;
 const ACTION_WEEKLY: u32 = 4;
@@ -59,6 +57,8 @@ const ACTION_POSITION: u32 = 12;
 const ACTION_PANEL: u32 = 14;
 const ACTION_LAYOUT: u32 = 17;
 const LAST_DISPLAY_ACTION: u32 = ACTION_LAYOUT + 4;
+const ACTION_HUB_SSH: u32 = 22;
+const ACTION_HUB_HTTPS: u32 = 23;
 
 struct App {
     input: mpsc::Sender<Event>,
@@ -251,7 +251,6 @@ fn show_menu(window: HWND, info: &Menu, point: POINT) -> u32 {
         unsafe { AppendMenuW(menu, flags, id as usize, text.as_ptr()) };
     };
     let check = |status| MF_STRING | if status { MF_CHECKED } else { MF_UNCHECKED };
-    append(MF_STRING, ACTION_REFRESH, "지금 새로고침");
     append(MF_STRING, ACTION_EVENT_PATH, "Claude 사용량 파일 또는 폴더");
     for (provider, action) in [
         (Provider::Claude, ACTION_CLAUDE_SCHEDULE),
@@ -262,6 +261,14 @@ fn show_menu(window: HWND, info: &Menu, point: POINT) -> u32 {
             append(MF_STRING | MF_DISABLED, 0, &line);
         }
     }
+    submenu(
+        menu,
+        "허브 연결",
+        [
+            (MF_STRING, ACTION_HUB_SSH, "SSH"),
+            (MF_STRING, ACTION_HUB_HTTPS, "HTTPS"),
+        ],
+    );
     append(
         check(info.widget),
         ACTION_WIDGET,
@@ -390,10 +397,6 @@ fn handle_menu(window: HWND, app: &RefCell<App>, mut point: POINT) {
     };
     let action = show_menu(window, &info, point);
     let result = match action {
-        ACTION_REFRESH => {
-            let _ = app.borrow().input.send(Event::Refresh);
-            Ok(())
-        }
         ACTION_WIDGET => {
             let widget = info.widget;
             let path = widget_setting();
@@ -420,6 +423,12 @@ fn handle_menu(window: HWND, app: &RefCell<App>, mut point: POINT) {
             ACTION_CLAUDE_SCHEDULE => preferences::schedule(window, Provider::Claude),
             _ => preferences::schedule(window, Provider::Codex),
         },
+        ACTION_HUB_SSH | ACTION_HUB_HTTPS => preferences::hub(window, action == ACTION_HUB_HTTPS)
+            .map(|connected| {
+                if connected {
+                    app.borrow_mut().restart = true;
+                }
+            }),
         ACTION_POSITION..=LAST_DISPLAY_ACTION => {
             let mut display = info.display;
             if action < ACTION_PANEL {
@@ -541,9 +550,6 @@ unsafe extern "system" fn window_proc(
             if let Some(popup) = &app.popup {
                 popup.sync(&app.state, app.display);
             }
-        }
-        POPUP_REFRESH => {
-            let _ = app.borrow().input.send(Event::Refresh);
         }
         POPUP_SETTINGS => handle_menu(window, app, point(wparam)),
         TRAY_MESSAGE => match (lparam as u32) & 0xffff {

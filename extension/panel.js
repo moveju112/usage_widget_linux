@@ -48,10 +48,6 @@ export class Panel {
         const header = box(false, 'aut-heading');
         header.add_child(label('사용 한도', 'aut-name'));
         header.add_child(spacer());
-        const buttons = box(false, 'aut-menu-actions');
-        const refreshButton = menuButton('사용량 새로고침', 'view-refresh-symbolic');
-        refreshButton.connect('clicked', () => this._actions.activate_action('refresh', null));
-        buttons.add_child(refreshButton);
         const gear = menuButton('트레이 설정', 'emblem-system-symbolic');
         gear.connect('clicked', () => {
             this._button.menu.close();
@@ -60,8 +56,7 @@ export class Panel {
             if (settings) Main.activateWindow(settings);
             else ext.openPreferences();
         });
-        buttons.add_child(gear);
-        header.add_child(buttons);
+        header.add_child(gear);
         this._content.actor.add_child(header);
         this._legend = label('바깥 5시간  ·  안쪽 7일  ·  점선 값 없음', 'aut-meta aut-received');
         this._content.actor.add_child(this._legend);
@@ -71,9 +66,6 @@ export class Panel {
             version => { this._installed = version; this._render(true); });
         this._actions = new Gio.SimpleActionGroup();
         this._actions.add_action(this._updates.action);
-        const refresh = Gio.SimpleAction.new_stateful('refresh', null, textState(''));
-        refresh.connect('activate', () => this._refresh());
-        this._actions.add_action(refresh);
         const reload = Gio.SimpleAction.new_stateful('reload', null, textState('수집 시작 중'));
         reload.connect('activate', () => this._restartWorker());
         this._actions.add_action(reload);
@@ -177,32 +169,14 @@ export class Panel {
         }
         this._input = null;
         this._process = null;
-        this._writing = false;
         this._restarting = false;
-        this._restartRequested = false;
     }
 
-    // Closing stdin lets the worker exit cleanly. The new one runs the binary on disk,
+    // Let the worker exit cleanly. The new one runs the binary on disk,
     // so an installed update reaches collection and schedules without logging out.
-    _refresh() {
-        if (!this._input) { this._start(); return; }
-        if (this._writing || this._restarting) return;
-        this._writing = true;
-        const cancel = this._cancel;
-        this._input.write_all_async(new TextEncoder().encode('refresh\n'), GLib.PRIORITY_DEFAULT,
-            cancel, (stream, result) => {
-                if (cancel.is_cancelled()) return;
-                this._writing = false;
-                try { stream.write_all_finish(result); } catch (_) { this._failed(); }
-                if (this._restartRequested) this._restartWorker();
-            });
-    }
-
     _restartWorker() {
         if (this._restarting) return;
         if (!this._input || !this._state.gracefulRestart) { this._reload(); return; }
-        if (this._writing) { this._restartRequested = true; return; }
-        this._restartRequested = false;
         this._restarting = true;
         this._actions.lookup_action('reload').set_enabled(false);
         const cancel = this._cancel;
@@ -316,7 +290,6 @@ export class Panel {
         }
         this._notice.text = this._state.notice ?? '';
         this._notice.visible = Boolean(this._state.notice);
-        this._actions.lookup_action('refresh').set_state(textState(this._notice.text));
         // An interrupted scheduled call is never replayed, so reloading waits for it to finish.
         const restart = this._actions.lookup_action('reload');
         restart.set_enabled(!calling && !this._restarting);

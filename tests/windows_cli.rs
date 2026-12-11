@@ -154,6 +154,37 @@ fn windows_hub_pairing_and_exchange_share_the_common_protocol() {
     let line = String::from_utf8(auth.stdout).unwrap();
     assert!(line.starts_with("restrict,command="));
     assert!(line.ends_with(" ai-usage-tray-hub\n") || line.ends_with(" ai-usage-tray-hub\r\n"));
+    let program_data = hub.path().join("program data");
+    let admin_keys = program_data.join("ssh/administrators_authorized_keys");
+    let user_keys = hub.path().join(".ssh/authorized_keys");
+    for file in [&admin_keys, &user_keys] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"# existing entries").unwrap();
+    }
+    for _ in 0..2 {
+        let result = send_json(
+            tray(hub.path(), "hub-register").env("ProgramData", &program_data),
+            &pair,
+        );
+        assert!(
+            result.status.success(),
+            "SSH registration failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let contents = [&admin_keys, &user_keys].map(|path| fs::read_to_string(path).unwrap());
+    assert!(
+        contents
+            .iter()
+            .all(|text| text.starts_with("# existing entries"))
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .map(|text| text.matches("restrict,command=").count())
+            .sum::<usize>(),
+        1
+    );
     let (forced, _) = line
         .strip_prefix("restrict,command=\"")
         .unwrap()

@@ -36,13 +36,9 @@ fn serve(paths: Paths) -> io::Result<()> {
     let input = tx.clone();
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
-            match line.trim() {
-                "refresh" if input.send(Event::Refresh).is_err() => return,
-                "restart" => {
-                    let _ = input.send(Event::Restart(None));
-                    return;
-                }
-                _ => (),
+            if line.trim() == "restart" {
+                let _ = input.send(Event::Restart(None));
+                return;
             }
         }
         let _ = input.send(Event::Closed);
@@ -64,6 +60,29 @@ fn run() -> io::Result<()> {
         "receiver-key" => relay::receiver_key(),
         "hub-connect" => hub::connect(&env::args_os().skip(2).collect::<Vec<_>>()),
         "hub-disconnect" => hub::disconnect(),
+        "hub-setup" => publish(&hub::setup(&hub::read_setup()?, &AtomicBool::new(false))?),
+        "hub-register" => hub::register(),
+        "hub-http" => {
+            let port = match env::args().nth(2) {
+                None => 8787,
+                Some(port) => port
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| io::Error::other("사용법: hub-http [PORT]"))?,
+            };
+            hub::listen(port)
+        }
+        "hub-invite" => match env::args().nth(2).as_deref() {
+            None => hub::invite(false),
+            Some("--runner") => hub::invite(true),
+            _ => Err(io::Error::other("사용법: hub-invite [--runner]")),
+        },
+        "hub-revoke" => hub::revoke(
+            &env::args()
+                .nth(2)
+                .ok_or_else(|| io::Error::other("사용법: hub-revoke DEVICE"))?,
+        ),
         "hub-key" => match env::args().skip(2).collect::<Vec<_>>().as_slice() {
             [] => hub::key(false),
             [option] if option == "--runner" => hub::key(true),
@@ -126,11 +145,11 @@ fn run() -> io::Result<()> {
         "install" | "start" | "uninstall" => install::run(&action),
         #[cfg(target_os = "linux")]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray install | start | uninstall | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-sync | hub-watch | hub-disconnect",
+            "사용법: ai-usage-tray install | start | uninstall | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-setup | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-http [PORT] | hub-invite [--runner] | hub-revoke DEVICE | hub-sync | hub-watch | hub-disconnect",
         )),
         #[cfg(windows)]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-sync | hub-watch | hub-disconnect | --version]",
+            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-setup | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-http [PORT] | hub-invite [--runner] | hub-revoke DEVICE | hub-sync | hub-watch | hub-disconnect | --version]",
         )),
     }
 }

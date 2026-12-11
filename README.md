@@ -38,7 +38,26 @@ Codex 7일 사용률이 양수에서 0%로 초기화되면 모델을 한 번 호
 
 ## Windows·Linux·VM 사용량 허브
 
-상시 켜져 있는 Windows 또는 Linux의 OpenSSH 서버를 허브로 쓸 수 있습니다. 트레이가 없는 VM도 참여할 수 있습니다. 허브는 Claude·Codex의 기간별 사용량과 모델별 한도를 보관합니다. 같은 계정의 값은 기간별로 최신 관측값을 사용합니다. 연결이 끊기면 트레이에서 마지막 동기화 값과 시간을 볼 수 있습니다.
+상시 켜져 있는 Windows 또는 Linux 기기를 허브로 쓸 수 있습니다. 트레이가 없는 VM도 참여할 수 있습니다. 허브는 Claude·Codex의 기간별 사용량과 모델별 한도를 보관합니다. 같은 계정의 값은 기간별로 최신 관측값을 사용합니다. 연결이 끊기면 트레이에서 마지막 동기화 값과 시간을 볼 수 있습니다.
+
+**트레이 설정의 `허브 연결`에서 SSH 또는 HTTPS를 선택하세요.** 두 방식은 허브의 같은 OS 계정을 사용하면 동일한 사용량을 공유합니다.
+
+| 방식 | 기기에 입력할 값 | 허브 준비 |
+| --- | --- | --- |
+| SSH | `tray@hub.example.com` | OpenSSH 서버, 허브 계정의 `PATH`에서 실행할 수 있는 `ai-usage-tray` |
+| HTTPS | `https://hub.example.com`, 초대 코드 | `hub-http` 실행, 도메인과 신뢰된 TLS 인증서가 있는 리버스 프록시 |
+
+**SSH 연결** 전에 기존 SSH 로그인 키 또는 에이전트로 허브에 접속하고 호스트 키를 확인하세요. `연결`을 누르면 앱이 동기화 전용 키를 생성하고 허브에서 제한된 키로 등록합니다. Windows OpenSSH 허브는 기본 셸이 `cmd.exe`여야 합니다. 사용자 지정 `AuthorizedKeysFile`을 쓰는 허브는 아래 수동 등록을 사용하세요.
+
+**HTTPS 연결**을 받으려면 허브 계정에서 `ai-usage-tray hub-http`를 계속 실행하세요. 기본 포트는 `127.0.0.1:8787`입니다. 같은 기기의 HTTPS 리버스 프록시를 이 주소로 연결하세요. [Caddy 설정 예시](https://caddyserver.com/docs/quick-starts/reverse-proxy#https-from-client-to-proxy)
+
+허브 계정에서 `ai-usage-tray hub-invite`로 기기마다 새 코드를 발급해 입력하세요. 코드는 15분 동안 한 기기에 사용할 수 있습니다. 예약 실행을 맡길 한 기기에는 `hub-invite --runner`로 발급하세요. 허브에서 `hub-revoke DEVICE`로 등록된 HTTPS 기기의 접근을 해제할 수 있습니다. `DEVICE`는 `hub-setup` 결과의 기기 식별자입니다. Windows에서는 명령의 실행 파일 이름을 `ai-usage-tray.exe`로 바꾸세요.
+
+### 트레이 없이 연결하기
+
+`hub-setup`은 표준 입력으로 연결 요청 JSON 한 줄을 받습니다. SSH는 `transport: "ssh"`, `address`를 사용하고, HTTPS는 `transport: "https"`, `address`, `code`를 사용합니다. 연결한 다음 `hub-watch`를 실행하세요.
+
+### SSH 수동 등록
 
 1. 각 기기에서 OpenSSH 클라이언트와 기기 전용 Ed25519 키를 준비하세요. 처음 연결할 때는 서버의 호스트 키를 확인해 `known_hosts`에 등록하세요. SSH 포트가 다르면 아래 주소 대신 SSH 설정의 호스트 별칭을 쓰세요.
 

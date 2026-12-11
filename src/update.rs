@@ -40,17 +40,21 @@ pub fn installed_order(number: &str) -> Option<[u64; 3]> {
     }
 }
 
-fn fetch(url: &str, file: &Path, limit: u64, asset: bool) -> io::Result<u16> {
+pub(crate) fn curl_command() -> io::Result<Command> {
     #[cfg(target_os = "linux")]
-    let mut curl = Command::new("curl");
+    return Ok(Command::new("curl"));
     #[cfg(windows)]
-    let mut curl = {
+    {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let mut command = Command::new(crate::windows::system_directory()?.join("curl.exe"));
         command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
+        Ok(command)
+    }
+}
+
+fn fetch(url: &str, file: &Path, limit: u64, asset: bool) -> io::Result<u16> {
+    let mut curl = curl_command()?;
     curl.args([
         "-q",
         "--silent",

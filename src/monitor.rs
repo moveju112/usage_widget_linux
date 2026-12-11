@@ -19,7 +19,6 @@ use std::{
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 const INTERVAL: Duration = Duration::from_secs(120);
 pub enum Event {
-    Refresh,
     Closed,
     Restart(Option<mpsc::Sender<()>>),
     Schedule(Provider, schedule::Update),
@@ -115,7 +114,6 @@ pub fn watch(
             next
         };
         let event = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
-        let manual = matches!(event, Ok(Event::Refresh));
         let mut changed = false;
         match event {
             Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
@@ -164,26 +162,19 @@ pub fn watch(
                     changed = true;
                 }
             }
-            Ok(Event::Refresh) if job.is_none() => next_query = Instant::now(),
-            _ => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if manual || Instant::now() >= next_local {
+        if Instant::now() >= next_local {
             let previous = reader.hub_account().map(str::to_owned);
             let value = reader.read(&paths);
             if value != state["claude"] || previous.as_deref() != reader.hub_account() {
                 state["claude"] = value;
-                state["notice"] = "".into();
                 changed = true;
-            } else if manual {
-                state["notice"] = "다음 Claude Code 응답 대기".into();
             }
             next_local = Instant::now() + Duration::from_secs(2);
         }
-        if manual {
-            next_hub = Instant::now();
-        }
         if let Some(hub) = &client {
-            if changed || manual {
+            if changed {
                 samples = hub::Samples::new(&state, reader.hub_account(), codex_account.as_deref());
                 display = hub.present(&state, &samples);
             }
@@ -199,9 +190,7 @@ pub fn watch(
                 weekly = None;
             }
         }
-        if (changed || manual)
-            && let Err(err) = publish(if paired { &display } else { &state })
-        {
+        if changed && let Err(err) = publish(if paired { &display } else { &state }) {
             break Err(err);
         }
     };

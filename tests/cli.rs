@@ -287,7 +287,7 @@ fn settings_origins_and_retries() {
     assert!(!u.dest().exists());
 }
 #[test]
-fn slow_query_and_manual_refresh() {
+fn slow_codex_query_allows_automatic_claude_updates_and_ignores_manual_refresh() {
     let u = User::new();
     u.fake("codex", "exec sleep 60");
     let mut p = u
@@ -325,16 +325,17 @@ fn slow_query_and_manual_refresh() {
     assert_eq!(initial["codex"]["status"], "loading");
     assert_eq!(initial["version"], env!("CARGO_PKG_VERSION"));
     u.capture(br#"{"rate_limits":{"five_hour":{"used_percentage":0}}}"#);
-    pipe.write_all(b"refresh\n").unwrap();
     let first = receive(|state| state["claude"]["windows"][0]["percent"] == 0);
     assert_eq!(first["codex"]["status"], "loading", "{first}");
-    pipe.write_all(b"refresh\n").unwrap();
-    let second = receive(|state| state["notice"] == "다음 Claude Code 응답 대기");
-    assert_eq!(first["claude"]["received"], second["claude"]["received"]);
     let start = Instant::now();
+    pipe.write_all(b"refresh\nrestart\n").unwrap();
     drop(pipe);
     assert!(p.wait().unwrap().success());
     assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(
+        !rx.into_iter()
+            .any(|state| state["notice"] == "다음 Claude Code 응답 대기")
+    );
 }
 #[test]
 fn timeout_is_independent() {
@@ -778,30 +779,21 @@ fn codex_weekly_wake_claim_survives_concurrency_failure_and_restart() {
                 thread::sleep(Duration::from_millis(10));
             }
         };
-        let refresh = |child: &mut std::process::Child| {
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(b"refresh\n")
-                .unwrap();
+        let collect = |percent| {
+            write_usage(percent, old_reset);
+            let (mut child, _updates) = scheduled_worker(&u, "UTC0", scenario);
+            let result = observed(f64::from(percent), old_reset);
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+            result
         };
-        write_usage(0, old_reset);
-        let (mut first, rx) = scheduled_worker(&u, "UTC0", scenario);
-        assert!(observed(0.0, old_reset)["handled"].is_null());
-        write_usage(9, old_reset);
-        refresh(&mut first);
-        observed(9.0, old_reset);
-        write_usage(0, old_reset);
-        refresh(&mut first);
-        assert!(observed(0.0, old_reset)["handled"].is_null());
-
-        write_usage(9, old_reset);
-        refresh(&mut first);
-        observed(9.0, old_reset);
+        assert!(collect(0)["handled"].is_null());
+        collect(9);
+        assert!(collect(0)["handled"].is_null());
+        collect(9);
         write_usage(0, next_reset);
+        let (mut first, rx) = scheduled_worker(&u, "UTC0", scenario);
         let (mut other, rx2) = scheduled_worker(&u, "UTC0", scenario);
-        refresh(&mut first);
         assert_eq!(observed(0.0, next_reset)["handled"].is_null(), disabled);
         if !disabled {
             let deadline = Instant::now() + Duration::from_secs(6);
@@ -1536,6 +1528,46 @@ fn running_tray_reads_path_changes_and_atomic_replacements() {
 }
 
 #[test]
+fn ssh_hub_button_registers_once_and_preserves_the_connection_on_failure() {
+    let hub = User::new();
+    let client = User::new();
+    let state = hub.path("home/.local/state/ai-usage-tray/hub");
+    let authorized = hub.path("home/.ssh/authorized_keys");
+    fs::create_dir_all(authorized.parent().unwrap()).unwrap();
+    fs::write(&authorized, b"# existing entry").unwrap();
+    client.fake("ssh", &format!(r#"
+export HOME='{}'
+case "$*" in
+  *' denied '* ) exit 255 ;;
+  *' ai-usage-tray hub-register') exec '{}' hub-register ;;
+  *' ai-usage-tray-hub')
+    device=$(awk '/hub-exchange/ {{ for (i=1; i<NF; i++) if ($i=="hub-exchange") print $(i+1) }}' '{}')
+    exec '{}' hub-exchange "$device" '{}'
+    ;;
+  *) exit 2 ;;
+esac"#, hub.path("home").display(), BIN, authorized.display(), BIN, state.display()));
+    let setup = |address| {
+        input(
+            client.command(BIN).arg("hub-setup"),
+            &serde_json::to_vec(&json!({
+                "transport":"ssh","address":address,"runner":true,
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(setup("tray@hub.example.com").status.success());
+    assert!(setup("tray@hub.example.com").status.success());
+    let entries = fs::read_to_string(&authorized).unwrap();
+    assert!(entries.starts_with("# existing entry\nrestrict,command="));
+    assert_eq!(entries.lines().count(), 2);
+    assert!(!setup("denied").status.success());
+    assert_eq!(fs::read_to_string(authorized).unwrap(), entries);
+    let connected = serde_json::from_slice::<Value>(&client.run("hub-sync").stdout).unwrap();
+    assert_eq!(connected["hub"]["online"], true);
+    assert_eq!(connected["hub"]["runner"], true);
+}
+
+#[test]
 fn hub_shares_live_usage_and_keeps_the_last_reply_when_offline() {
     let hub = User::new();
     let (windows, runner_tz) = scheduled_user("00:00", "23:59");
@@ -1652,7 +1684,7 @@ done"#));
     assert_eq!(offline["hub"]["runner"], false);
     assert!(offline["hub"]["synced"].as_f64() >= first["hub"]["synced"].as_f64());
     assert_eq!(offline["codex"]["windows"][0]["percent"], 33);
-    assert_eq!(offline["codex"]["source"], "SSH 허브");
+    assert_eq!(offline["codex"]["source"], "허브");
 
     codex(&linux, "other-workspace", 91);
     let other = sync(&linux);

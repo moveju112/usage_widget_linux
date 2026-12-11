@@ -17,8 +17,8 @@ use windows_sys::{
             Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED},
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetFocus, SetActiveWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR,
-                VK_RETURN, VK_TAB, VK_UP,
+                SetActiveWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN,
+                VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -28,7 +28,6 @@ use windows_sys::{
 
 const CLASS: *const u16 = w!("AIUsageTrayDetails");
 const TITLE: *const u16 = w!("사용 한도");
-const REFRESH: usize = 1;
 const SETTINGS: usize = 2;
 const PADDING: f32 = 20.0;
 const HEADER: f32 = 64.0;
@@ -276,7 +275,7 @@ impl Open {
 
 pub(in crate::windows) struct Popup {
     window: HWND,
-    buttons: [HWND; 2],
+    settings: HWND,
     open: Box<RefCell<Option<Open>>>,
 }
 
@@ -314,34 +313,27 @@ impl Popup {
             }
             let mut popup = Self {
                 window,
-                buttons: [null_mut(); 2],
+                settings: null_mut(),
                 open: Box::default(),
             };
             SetWindowLongPtrW(window, GWLP_USERDATA, &*popup.open as *const _ as isize);
-            let buttons = [
-                (REFRESH, w!("사용량 새로고침")),
-                (SETTINGS, w!("트레이 설정")),
-            ]
-            .map(|(id, label)| {
-                CreateWindowExW(
-                    0,
-                    w!("BUTTON"),
-                    label,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                    window,
-                    id as _,
-                    module,
-                    null(),
-                )
-            });
-            if buttons.iter().any(|button| button.is_null()) {
+            popup.settings = CreateWindowExW(
+                0,
+                w!("BUTTON"),
+                w!("트레이 설정"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                0,
+                0,
+                window,
+                SETTINGS as _,
+                module,
+                null(),
+            );
+            if popup.settings.is_null() {
                 return None;
             }
-            popup.buttons = buttons;
             Some(popup)
         }
     }
@@ -373,11 +365,7 @@ impl Popup {
         unsafe {
             SetForegroundWindow(self.window);
             SetActiveWindow(self.window);
-            SetFocus(if keyboard {
-                self.buttons[0]
-            } else {
-                self.window
-            });
+            SetFocus(if keyboard { self.settings } else { self.window });
         }
         true
     }
@@ -410,20 +398,17 @@ impl Popup {
     }
 
     fn place(&self, p: Placement) {
-        for (index, button) in self.buttons.iter().enumerate() {
-            let x = p.width() - PADDING - if index == 0 { 68.0 } else { 30.0 };
-            unsafe {
-                SetWindowPos(
-                    *button,
-                    null_mut(),
-                    p.px(x),
-                    p.px(p.body_top() + 17.0),
-                    p.px(30.0),
-                    p.px(30.0),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-        }
+        unsafe {
+            SetWindowPos(
+                self.settings,
+                null_mut(),
+                p.px(p.width() - PADDING - 30.0),
+                p.px(p.body_top() + 17.0),
+                p.px(30.0),
+                p.px(30.0),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
         p.apply_region(self.window);
         unsafe {
             SetWindowPos(
@@ -442,23 +427,17 @@ impl Popup {
     pub fn key(&self, message: &MSG) -> bool {
         if message.message != WM_KEYDOWN
             || !self.visible()
-            || (message.hwnd != self.window && !self.buttons.contains(&message.hwnd))
+            || (message.hwnd != self.window && message.hwnd != self.settings)
         {
             return false;
         }
         match message.wParam as u16 {
             VK_ESCAPE => self.hide(),
             VK_TAB => unsafe {
-                let focus = GetFocus();
-                let button = if focus == self.buttons[0] {
-                    self.buttons[1]
-                } else {
-                    self.buttons[0]
-                };
-                SetFocus(button);
+                SetFocus(self.settings);
             },
-            VK_RETURN if self.buttons.contains(&message.hwnd) => unsafe {
-                SendMessageW(message.hwnd, BM_CLICK, 0, 0);
+            VK_RETURN if message.hwnd == self.settings => unsafe {
+                SendMessageW(self.settings, BM_CLICK, 0, 0);
             },
             VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
                 let delta = match message.wParam as u16 {
@@ -526,21 +505,12 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wparam: WPARAM, lparam: L
                 return 1;
             }
         }
-        WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => unsafe {
+        WM_COMMAND if wparam >> 16 == BN_CLICKED as usize && wparam & 0xffff == SETTINGS => unsafe {
             let owner = GetWindow(window, GW_OWNER);
-            match wparam & 0xffff {
-                REFRESH => {
-                    PostMessageW(owner, windows::POPUP_REFRESH, 0, 0);
-                }
-                SETTINGS => {
-                    let anchor = windows::rect(lparam as HWND).unwrap_or_default();
-                    let point =
-                        (anchor.left as u16 as usize) | ((anchor.bottom as u16 as usize) << 16);
-                    ShowWindow(window, SW_HIDE);
-                    PostMessageW(owner, windows::POPUP_SETTINGS, point, 0);
-                }
-                _ => {}
-            }
+            let anchor = windows::rect(lparam as HWND).unwrap_or_default();
+            let point = (anchor.left as u16 as usize) | ((anchor.bottom as u16 as usize) << 16);
+            ShowWindow(window, SW_HIDE);
+            PostMessageW(owner, windows::POPUP_SETTINGS, point, 0);
         },
         _ => return unsafe { DefWindowProcW(window, msg, wparam, lparam) },
     }
@@ -652,58 +622,22 @@ fn draw_button(item: &DRAWITEMSTRUCT, scale: f32) {
             };
         }
         let (x, y) = (width / 2.0, height / 2.0);
-        let lines = |points: &[(f32, f32)]| {
-            let points: Vec<_> = points
-                .iter()
-                .map(|&(dx, dy)| PointF {
-                    X: x + dx,
-                    Y: y + dy,
-                })
-                .collect();
-            unsafe {
-                GdipDrawLines(
-                    graphics.ptr,
-                    outline.ptr,
-                    points.as_ptr(),
-                    points.len() as i32,
-                )
-            };
-        };
-        if item.CtlID as usize == REFRESH {
-            unsafe {
-                GdipDrawArc(
-                    graphics.ptr,
-                    outline.ptr,
-                    x - 6.0,
-                    y - 6.0,
-                    12.0,
-                    12.0,
-                    208.0,
-                    130.0,
-                );
-                GdipDrawArc(
-                    graphics.ptr,
-                    outline.ptr,
-                    x - 6.0,
-                    y - 6.0,
-                    12.0,
-                    12.0,
-                    28.0,
-                    130.0,
-                );
+        let points: [PointF; 33] = std::array::from_fn(|step| {
+            let angle = (step as f32 - 1.5) * std::f32::consts::TAU / 32.0;
+            let radius = if step % 4 < 2 { 7.0 } else { 5.4 };
+            PointF {
+                X: x + radius * angle.sin(),
+                Y: y + radius * angle.cos(),
             }
-            lines(&[(6.0, -6.0), (6.0, -2.0), (2.0, -2.0)]);
-            lines(&[(-6.0, 6.0), (-6.0, 2.0), (-2.0, 2.0)]);
-        } else {
-            let points: Vec<_> = (0..=32)
-                .map(|step| {
-                    let angle = (step as f32 - 1.5) * std::f32::consts::TAU / 32.0;
-                    let radius = if step % 4 < 2 { 7.0 } else { 5.4 };
-                    (radius * angle.sin(), radius * angle.cos())
-                })
-                .collect();
-            lines(&points);
-            unsafe { GdipDrawEllipse(graphics.ptr, outline.ptr, x - 2.4, y - 2.4, 4.8, 4.8) };
+        });
+        unsafe {
+            GdipDrawLines(
+                graphics.ptr,
+                outline.ptr,
+                points.as_ptr(),
+                points.len() as i32,
+            );
+            GdipDrawEllipse(graphics.ptr, outline.ptr, x - 2.4, y - 2.4, 4.8, 4.8);
         }
     }
     drop(graphics);
@@ -1137,7 +1071,16 @@ mod tests {
     }
 
     #[test]
-    fn buttons_paint_the_whole_background_at_supported_scales() {
+    fn settings_is_the_only_popup_control() {
+        let popup = Popup::new(null_mut()).unwrap();
+        unsafe {
+            assert_eq!(GetWindow(popup.window, GW_CHILD), popup.settings);
+            assert!(GetWindow(popup.settings, GW_HWNDNEXT).is_null());
+        }
+    }
+
+    #[test]
+    fn settings_button_paints_the_whole_background_at_supported_scales() {
         let _panel = super::super::Panel::new().unwrap();
         let background = Palette::current().popup.to_le_bytes();
         for (scale, size) in [(1.0, 30), (1.25, 38), (1.5, 45)] {
@@ -1150,7 +1093,7 @@ mod tests {
                 bottom: 4 + size,
             };
             let item = DRAWITEMSTRUCT {
-                CtlID: REFRESH as u32,
+                CtlID: SETTINGS as u32,
                 hDC: surface.dc,
                 rcItem: area,
                 ..Default::default()

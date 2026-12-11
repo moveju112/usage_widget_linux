@@ -7,6 +7,69 @@ import {panelStyles, detailStyles} from './display.js';
 
 import {actionPath, openScheduleWindow} from './settings.js';
 
+function addHubConnection(page, window, executable, actions) {
+    const group = new Adw.PreferencesGroup({title: '허브 연결'});
+    const method = new Adw.ComboRow({title: '연결 방식', model: Gtk.StringList.new(['SSH', 'HTTPS'])});
+    const address = new Adw.EntryRow({title: 'SSH 주소 (계정@호스트)'});
+    const code = new Adw.PasswordEntryRow({title: '초대 코드', visible: false});
+    const runner = new Adw.SwitchRow({title: '이 기기에서 예약 실행'});
+    const row = new Adw.ActionRow({title: '허브에 연결'});
+    const connect = new Gtk.Button({label: '연결', valign: Gtk.Align.CENTER, sensitive: false});
+    row.add_suffix(connect);
+    for (const item of [method, address, code, runner, row]) group.add(item);
+    page.add(group);
+
+    const addresses = ['', ''];
+    let previous = 0;
+    let busy = false;
+    const update = () => {
+        connect.sensitive = !busy && Boolean(address.text.trim()) && (!method.selected || Boolean(code.text.trim()));
+    };
+    method.connect('notify::selected', () => {
+        addresses[previous] = address.text;
+        previous = method.selected;
+        address.title = previous ? 'HTTPS 주소' : 'SSH 주소 (계정@호스트)';
+        address.text = addresses[previous];
+        code.visible = Boolean(previous);
+        runner.visible = !previous;
+        update();
+    });
+    address.connect('changed', update);
+    code.connect('changed', update);
+    connect.connect('clicked', () => {
+        busy = true;
+        method.sensitive = address.sensitive = code.sensitive = runner.sensitive = false;
+        row.subtitle = '허브 연결 확인 중';
+        update();
+        const input = JSON.stringify(method.selected
+            ? {transport: 'https', address: address.text, code: code.text}
+            : {transport: 'ssh', address: address.text, runner: runner.active});
+        const finish = (error) => {
+            busy = false;
+            method.sensitive = address.sensitive = code.sensitive = runner.sensitive = true;
+            if (error) row.subtitle = error;
+            else {
+                code.text = '';
+                if (actions.get_action_enabled('reload')) {
+                    actions.activate_action('reload', null);
+                    row.subtitle = '연결됨 · 트레이 다시 시작 중';
+                } else row.subtitle = '연결됨 · 트레이를 다시 시작하면 적용돼.';
+            }
+            update();
+        };
+        try {
+            const flags = Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE;
+            const process = Gio.Subprocess.new([executable, 'hub-setup'], flags);
+            process.communicate_utf8_async(input + '\n', null, (child, result) => {
+                try {
+                    const [, , error] = child.communicate_utf8_finish(result);
+                    finish(child.get_successful() ? null : (error?.trim() || '허브에 연결할 수 없어.'));
+                } catch (_) { finish('허브에 연결할 수 없어.'); }
+            });
+        } catch (_) { finish('허브 연결 프로그램을 실행할 수 없어.'); }
+    });
+}
+
 export default class Preferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         window.title = '트레이 설정';
@@ -36,9 +99,10 @@ export default class Preferences extends ExtensionPreferences {
             }));
         }
         addEventSource(page, window);
+        const actions = Gio.DBusActionGroup.get(Gio.DBus.session, 'org.gnome.Shell', actionPath);
+        addHubConnection(page, window, this.dir.get_child('ai-usage-tray').get_path(), actions);
         const schedules = new Adw.PreferencesGroup({title: '예약 창'});
         page.add(schedules);
-        const actions = Gio.DBusActionGroup.get(Gio.DBus.session, 'org.gnome.Shell', actionPath);
         const rows = new Map();
         for (const service of ['Claude', 'Codex']) {
             const row = new Adw.ActionRow({title: service + ' 예약', activatable: true, use_markup: false});

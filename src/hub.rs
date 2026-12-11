@@ -13,6 +13,11 @@ use std::{
     time::Duration,
 };
 
+mod https;
+mod pairing;
+pub use https::{invite, listen, revoke};
+pub use pairing::{register, setup};
+
 pub const INTERVAL: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_PACKET: u64 = 32 * 1024;
@@ -48,6 +53,10 @@ fn read_line(reader: impl Read) -> io::Result<Value> {
         return Err(invalid());
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+pub fn read_setup() -> io::Result<Value> {
+    read_line(io::stdin().lock())
 }
 
 fn account(v: &Value) -> Option<&str> {
@@ -122,7 +131,7 @@ fn merge(before: &Value, incoming: &Value, latest: f64) -> Option<Value> {
         .chain(&models)
         .filter_map(|row| row["received"].as_f64())
         .max_by(f64::total_cmp)?;
-    let mut result = snapshot("SSH 허브", windows, Some(received), "ok");
+    let mut result = snapshot("허브", windows, Some(received), "ok");
     if !models.is_empty() {
         result["models"] = models.into();
     }
@@ -244,7 +253,18 @@ fn forced_command(dir: &Path, id: &str) -> io::Result<String> {
 }
 
 pub fn key(runner: bool) -> io::Result<()> {
-    let pair = read_line(io::stdin().lock())?;
+    let (device, line) = key_entry(&read_line(io::stdin().lock())?)?;
+    if runner {
+        let dir = state_folder();
+        fs::create_dir_all(&dir)?;
+        let _lock = relay::locked(&dir.join("lock"))?;
+        claim_runner(&dir, &device)?;
+    }
+    println!("{line}");
+    Ok(())
+}
+
+fn key_entry(pair: &Value) -> io::Result<(String, String)> {
     if pair["version"] != 1 {
         return Err(invalid());
     }
@@ -252,21 +272,28 @@ pub fn key(runner: bool) -> io::Result<()> {
     let device = hash(&key);
     let dir = state_folder();
     let command = forced_command(&dir, &device)?;
-    if runner {
-        fs::create_dir_all(&dir)?;
-        let _lock = relay::locked(&dir.join("lock"))?;
-        let file = dir.join("runner.json");
-        let current = schedule::read_optional(&file)?;
-        if current.is_null() {
-            write(&file, &json!({"device":device}))?;
-        } else if current["device"] != device {
-            return Err(io::Error::other(
-                "이미 다른 허브 예약 실행 기기가 지정돼 있어.",
-            ));
-        }
+    Ok((
+        device,
+        format!("restrict,command=\"{command}\" {key} ai-usage-tray-hub"),
+    ))
+}
+
+fn claim_runner(dir: &Path, device: &str) -> io::Result<()> {
+    match designated_runner(dir)?.as_deref() {
+        None => write(&dir.join("runner.json"), &json!({"device":device})),
+        Some(current) if current == device => Ok(()),
+        _ => Err(io::Error::other(
+            "이미 다른 허브 예약 실행 기기가 지정돼 있어.",
+        )),
     }
-    println!("restrict,command=\"{command}\" {key} ai-usage-tray-hub");
-    Ok(())
+}
+
+fn designated_runner(dir: &Path) -> io::Result<Option<String>> {
+    let ssh = schedule::read_optional(&dir.join("runner.json"))?;
+    if let Some(device) = account(&ssh["device"]) {
+        return Ok(Some(device.to_owned()));
+    }
+    https::runner(dir)
 }
 
 pub fn receive(device: &str, dir: &Path) -> io::Result<Value> {
@@ -276,15 +303,21 @@ pub fn receive(device: &str, dir: &Path) -> io::Result<Value> {
     let request = read_line(io::stdin().lock())?;
     fs::create_dir_all(dir)?;
     let _lock = relay::locked(&dir.join("lock"))?;
+    exchange_locked(device, dir, &request)
+}
+
+fn exchange_locked(device: &str, dir: &Path, request: &Value) -> io::Result<Value> {
     let file = dir.join("usage.json");
     let old = schedule::read_optional(&file)?;
     let current = if old.is_null() { json!({}) } else { old };
-    let next = payload(&current, &request, now())?;
-    let runner = schedule::read_optional(&dir.join("runner.json"))?;
+    let next = payload(&current, request, now())?;
+    let runner = designated_runner(dir)?;
     if next != current {
         write(&file, &next)?;
     }
-    Ok(json!({"version":1,"device":device,"providers":next,"runner":runner["device"] == device}))
+    Ok(
+        json!({"version":1,"device":device,"providers":next,"runner":runner.as_deref() == Some(device)}),
+    )
 }
 
 pub fn connect(args: &[OsString]) -> io::Result<()> {
@@ -307,40 +340,81 @@ pub fn disconnect() -> io::Result<()> {
 
 #[derive(Clone)]
 pub struct Endpoint {
-    host: String,
-    key: PathBuf,
+    transport: Transport,
     device: String,
 }
 
+#[derive(Clone)]
+enum Transport {
+    Ssh { host: String, key: PathBuf },
+    Https { url: String, credential: String },
+}
+
 impl Endpoint {
-    pub fn exchange(&self, samples: &Samples, cancel: &AtomicBool) -> Option<Value> {
-        #[cfg(unix)]
-        let mut cmd = Command::new("ssh");
-        #[cfg(windows)]
-        let mut cmd = Command::new(
-            crate::windows::system_directory()
-                .ok()?
-                .join("OpenSSH/ssh.exe"),
-        );
-        relay::ssh_args(&mut cmd, &self.host, &self.key, "ai-usage-tray-hub");
-        let request = samples.request();
-        let reply = cli::run(
-            cmd,
-            cancel,
-            DEADLINE,
-            "SSH 허브",
-            move |mut input, output| {
-                if serde_json::to_writer(&mut input, &request).is_err()
-                    || input.write_all(b"\n").is_err()
-                {
-                    return Value::Null;
+    fn from_config(cfg: &Value) -> Option<Self> {
+        if cfg["version"] != 1 {
+            return None;
+        }
+        let device = account(&cfg["device"])?.to_owned();
+        let transport = match cfg["transport"].as_str() {
+            None | Some("ssh") => {
+                let host = cfg["host"]
+                    .as_str()
+                    .filter(|s| relay::valid_host(s))?
+                    .to_owned();
+                let key = PathBuf::from(cfg["key"].as_str()?);
+                if !key.is_absolute() {
+                    return None;
                 }
-                drop(input);
-                read_line(output).unwrap_or_default()
-            },
-        );
+                Transport::Ssh { host, key }
+            }
+            Some("https") => {
+                let url = https::origin(cfg["url"].as_str()?)?;
+                let credential = account(&cfg["credential"])?;
+                if hash(credential) != device {
+                    return None;
+                }
+                Transport::Https {
+                    url,
+                    credential: credential.to_owned(),
+                }
+            }
+            _ => return None,
+        };
+        Some(Self { transport, device })
+    }
+
+    pub fn exchange(&self, samples: &Samples, cancel: &AtomicBool) -> Option<Value> {
+        self.request(samples.request(), cancel)
+    }
+
+    fn request(&self, request: Value, cancel: &AtomicBool) -> Option<Value> {
+        let reply = match &self.transport {
+            Transport::Ssh { host, key } => {
+                let mut cmd = pairing::openssh("ssh").ok()?;
+                relay::ssh_args(&mut cmd, host, key, "ai-usage-tray-hub");
+                request_json(cmd, request, cancel)
+            }
+            Transport::Https { url, credential } => https::post(
+                url,
+                "/v1/exchange",
+                json!({"credential":credential,"usage":request}),
+                cancel,
+            )
+            .ok()?,
+        };
         normalize_reply(&reply, &self.device)
     }
+}
+
+fn request_json(cmd: Command, request: Value, cancel: &AtomicBool) -> Value {
+    cli::run(cmd, cancel, DEADLINE, "허브", move |mut input, output| {
+        if serde_json::to_writer(&mut input, &request).is_err() || input.write_all(b"\n").is_err() {
+            return Value::Null;
+        }
+        drop(input);
+        read_line(output).unwrap_or_default()
+    })
 }
 
 fn normalize_reply(reply: &Value, expected_device: &str) -> Option<Value> {
@@ -367,18 +441,7 @@ impl Client {
             Ok(cfg) => cfg,
             Err(_) => Value::Null,
         };
-        let endpoint = (|| {
-            if cfg["version"] != 1 {
-                return None;
-            }
-            let device = account(&cfg["device"])?.to_owned();
-            let host = cfg["host"]
-                .as_str()
-                .filter(|s| relay::valid_host(s))?
-                .to_owned();
-            let key = PathBuf::from(cfg["key"].as_str()?);
-            key.is_absolute().then_some(Endpoint { host, key, device })
-        })();
+        let endpoint = Endpoint::from_config(&cfg);
         let cache_scope = hash(&cfg.to_string());
         let cached = json_file(&cache_file())
             .filter(|value| endpoint.is_some() && value["scope"] == cache_scope)

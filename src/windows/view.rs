@@ -54,7 +54,6 @@ fn period(data: &Value, minutes: u64) -> Option<&Value> {
 pub(super) struct PanelService {
     pub values: [Option<f64>; 2],
     pub stale: [bool; 2],
-    pub flags: String,
 }
 
 impl PanelService {
@@ -66,30 +65,8 @@ impl PanelService {
             stale: std::array::from_fn(|index| {
                 values[index].is_some() && periods[index].is_some_and(|row| stale(row, data, now))
             }),
-            flags: model_flags(data, now, values[1]),
         }
     }
-}
-
-fn model_flags(data: &Value, now: f64, weekly: Option<f64>) -> String {
-    let Some(weekly) = weekly else {
-        return String::new();
-    };
-    data["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            row["minutes"] == 10080
-                && row["percent"]
-                    .as_f64()
-                    .is_some_and(|percent| percent > weekly)
-                && available_percent(row, now).is_some()
-        })
-        .filter_map(|row| row["name"].as_str()?.chars().next())
-        .take(4)
-        .flat_map(char::to_uppercase)
-        .collect()
 }
 
 fn available_percent(row: &Value, now: f64) -> Option<f64> {
@@ -331,10 +308,8 @@ mod tests {
             PanelService {
                 values: [None, Some(0.01)],
                 stale: [false, true],
-                flags: "F".into(),
             }
         );
-        assert!(PanelService::new(&data, 4000.0).flags.is_empty());
         let detail = DetailService::new("Claude", &data, 2900.0);
         assert_eq!(detail.periods, [None, Some(0.01)]);
         assert_eq!(detail.rows[0].note, "초기화 후 새 값 대기");

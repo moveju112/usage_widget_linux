@@ -7,16 +7,48 @@ import {panelStyles, detailStyles} from './display.js';
 
 import {actionPath, openScheduleWindow} from './settings.js';
 
-function addHubConnection(page, window, executable, actions) {
+// Runs a collector command and reports its error text, or null on success.
+function runTool(executable, args, input, finish) {
+    try {
+        const flags = Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE;
+        const process = Gio.Subprocess.new([executable, ...args], flags);
+        process.communicate_utf8_async(input, null, (child, result) => {
+            try {
+                const [, , error] = child.communicate_utf8_finish(result);
+                finish(child.get_successful() ? null : (error?.trim() || '허브 요청을 처리할 수 없어.'));
+            } catch (_) { finish('허브 요청을 처리할 수 없어.'); }
+        });
+    } catch (_) { finish('허브 연결 프로그램을 실행할 수 없어.'); }
+}
+
+// Applies a changed hub setting by restarting the collector, or says when that has to wait.
+function restartTray(actions) {
+    if (!actions.get_action_enabled('reload')) return '트레이를 다시 시작하면 적용돼.';
+    actions.activate_action('reload', null);
+    return '트레이 다시 시작 중';
+}
+
+function hubState(actions) {
+    try {
+        return JSON.parse(actions.get_action_state('hub')?.deepUnpack() || 'null');
+    } catch (_) {
+        return null;
+    }
+}
+
+function addHubConnection(page, executable, actions) {
     const group = new Adw.PreferencesGroup({title: '허브 연결'});
     const method = new Adw.ComboRow({title: '연결 방식', model: Gtk.StringList.new(['SSH', 'HTTPS'])});
     const address = new Adw.EntryRow({title: 'SSH 주소 (계정@호스트)'});
     const code = new Adw.PasswordEntryRow({title: '초대 코드', visible: false});
-    const runner = new Adw.SwitchRow({title: '이 기기에서 예약 실행'});
     const row = new Adw.ActionRow({title: '허브에 연결'});
     const connect = new Gtk.Button({label: '연결', valign: Gtk.Align.CENTER, sensitive: false});
     row.add_suffix(connect);
-    for (const item of [method, address, code, runner, row]) group.add(item);
+    const connected = new Adw.ActionRow({title: '연결됨', visible: false});
+    const disconnect = new Gtk.Button({label: '연결 해제', valign: Gtk.Align.CENTER});
+    connected.add_suffix(disconnect);
+    const form = [method, address, code, row];
+    for (const item of [connected, ...form]) group.add(item);
     page.add(group);
 
     const addresses = ['', ''];
@@ -24,6 +56,7 @@ function addHubConnection(page, window, executable, actions) {
     let busy = false;
     const update = () => {
         connect.sensitive = !busy && Boolean(address.text.trim()) && (!method.selected || Boolean(code.text.trim()));
+        disconnect.sensitive = !busy;
     };
     method.connect('notify::selected', () => {
         addresses[previous] = address.text;
@@ -31,44 +64,63 @@ function addHubConnection(page, window, executable, actions) {
         address.title = previous ? 'HTTPS 주소' : 'SSH 주소 (계정@호스트)';
         address.text = addresses[previous];
         code.visible = Boolean(previous);
-        runner.visible = !previous;
         update();
     });
     address.connect('changed', update);
     code.connect('changed', update);
     connect.connect('clicked', () => {
         busy = true;
-        method.sensitive = address.sensitive = code.sensitive = runner.sensitive = false;
+        method.sensitive = address.sensitive = code.sensitive = false;
         row.subtitle = '허브 연결 확인 중';
         update();
         const input = JSON.stringify(method.selected
             ? {transport: 'https', address: address.text, code: code.text}
-            : {transport: 'ssh', address: address.text, runner: runner.active});
-        const finish = (error) => {
+            : {transport: 'ssh', address: address.text});
+        runTool(executable, ['hub-setup'], input + '\n', error => {
             busy = false;
-            method.sensitive = address.sensitive = code.sensitive = runner.sensitive = true;
+            method.sensitive = address.sensitive = code.sensitive = true;
             if (error) row.subtitle = error;
             else {
                 code.text = '';
-                if (actions.get_action_enabled('reload')) {
-                    actions.activate_action('reload', null);
-                    row.subtitle = '연결됨 · 트레이 다시 시작 중';
-                } else row.subtitle = '연결됨 · 트레이를 다시 시작하면 적용돼.';
+                row.subtitle = '연결됨 · ' + restartTray(actions);
             }
             update();
-        };
-        try {
-            const flags = Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE;
-            const process = Gio.Subprocess.new([executable, 'hub-setup'], flags);
-            process.communicate_utf8_async(input + '\n', null, (child, result) => {
-                try {
-                    const [, , error] = child.communicate_utf8_finish(result);
-                    finish(child.get_successful() ? null : (error?.trim() || '허브에 연결할 수 없어.'));
-                } catch (_) { finish('허브에 연결할 수 없어.'); }
-            });
-        } catch (_) { finish('허브 연결 프로그램을 실행할 수 없어.'); }
+        });
     });
+    disconnect.connect('clicked', () => {
+        busy = true;
+        update();
+        runTool(executable, ['hub-disconnect'], '', error => {
+            busy = false;
+            connected.subtitle = error ?? '연결 해제됨 · ' + restartTray(actions);
+            update();
+        });
+    });
+    // The collector reports the saved hub; until it restarts, a fresh connection is shown on the form row.
+    return hub => {
+        const linked = Boolean(hub?.transport);
+        connected.visible = linked;
+        for (const item of form) item.visible = !linked && (item !== code || Boolean(method.selected));
+        // The hub host shares its own usage and has no connection to remove.
+        const host = hub?.transport === 'local';
+        connected.title = host ? '이 기기가 허브' : '연결됨';
+        disconnect.visible = !host;
+        if (linked && !busy) {
+            connected.subtitle = host ? (hub.online ? '' : '허브 저장소를 읽을 수 없음')
+                : (hub.transport === 'https' ? 'HTTPS' : 'SSH') + ' · ' + hub.address
+                + (hub.online ? '' : ' · 연결 안 됨');
+        }
+    };
 }
+
+const runnerText = {
+    local: '허브에 연결하지 않아 이 기기에서 예약을 실행해.',
+    runner: '이 기기가 예약 호출과 주간 자동 깨우기를 맡고 있어.',
+    standby: '다른 기기가 예약을 맡고 있어. 켜면 이 기기로 옮겨.',
+    offline: '허브 연결 안 됨 · 다시 연결될 때까지 예약 호출을 쉬어.',
+    claiming: '이 기기로 옮기는 중 · 허브와 다음 동기화 때 적용돼.',
+    releasing: '예약 실행을 넘기는 중 · 허브와 다음 동기화 때 적용돼.',
+};
 
 export default class Preferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
@@ -100,10 +152,27 @@ export default class Preferences extends ExtensionPreferences {
         }
         addEventSource(page, window);
         const actions = Gio.DBusActionGroup.get(Gio.DBus.session, 'org.gnome.Shell', actionPath);
-        addHubConnection(page, window, this.dir.get_child('ai-usage-tray').get_path(), actions);
-        const schedules = new Adw.PreferencesGroup({title: '예약 창'});
+        const executable = this.dir.get_child('ai-usage-tray').get_path();
+        const syncHub = addHubConnection(page, executable, actions);
+        const schedules = new Adw.PreferencesGroup({title: '예약'});
         page.add(schedules);
+        const runner = new Adw.SwitchRow({title: '이 기기에서 예약 실행'});
+        schedules.add(runner);
+        let showing = false;
+        let runnerBusy = false;
+        runner.connect('notify::active', () => {
+            if (showing || runnerBusy) return;
+            runnerBusy = true;
+            runner.sensitive = false;
+            runTool(executable, ['hub-runner', runner.active ? 'on' : 'off'], '', error => {
+                runnerBusy = false;
+                if (error) window.add_toast(new Adw.Toast({title: error}));
+                else restartTray(actions);
+                sync();
+            });
+        });
         const rows = new Map();
+        const scheduleRows = [];
         for (const service of ['Claude', 'Codex']) {
             const row = new Adw.ActionRow({title: service + ' 예약', activatable: true, use_markup: false});
             row.add_suffix(new Gtk.Image({icon_name: 'window-new-symbolic'}));
@@ -117,11 +186,13 @@ export default class Preferences extends ExtensionPreferences {
             });
             schedules.add(row);
             rows.set(service.toLowerCase(), row);
+            scheduleRows.push(row);
         }
         const weeklyWake = new Adw.SwitchRow({title: 'Codex 주간 초기화 시 자동 깨우기',
             subtitle: '7일 사용률이 0%로 돌아오면 모델을 한 번 호출해.'});
         settings.bind('codex-weekly-wake', weeklyWake, 'active', Gio.SettingsBindFlags.DEFAULT);
         schedules.add(weeklyWake);
+        scheduleRows.push(weeklyWake);
         const updates = new Adw.PreferencesGroup();
         page.add(updates);
         const automatic = new Adw.SwitchRow({title: '자동 업데이트',
@@ -138,6 +209,16 @@ export default class Preferences extends ExtensionPreferences {
             rows.set(key, row);
         }
         const sync = () => {
+            const hub = hubState(actions);
+            syncHub(hub);
+            const scheduling = hub?.scheduling ?? 'local';
+            showing = true;
+            runner.active = scheduling === 'local' || Boolean(hub?.designated);
+            showing = false;
+            runner.subtitle = runnerText[scheduling] ?? runnerText.local;
+            runner.sensitive = !runnerBusy && scheduling !== 'local';
+            // Only the device that runs schedules may change them, so the others show them as unavailable.
+            for (const row of scheduleRows) row.sensitive = scheduling === 'local' || scheduling === 'runner';
             for (const [key, row] of rows) {
                 const state = actions.get_action_state(key);
                 // A panel loaded before this button existed still exports its other actions.

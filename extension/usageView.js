@@ -2,7 +2,7 @@ import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
-import {aheadModels, inlineAmounts, modelReadings, modelText, panelPeriods, percent, periodLabel, reading} from './display.js';
+import {inlineAmounts, modelReadings, modelText, panelPeriods, percent, periodLabel, reading} from './display.js';
 
 const center = Clutter.ActorAlign.CENTER;
 const periodIcons = {300: 'preferences-system-time-symbolic', 10080: 'x-office-calendar-symbolic'};
@@ -47,16 +47,6 @@ export function modelNote(view, model) {
     if (model.share != null && base?.resets != null && model.resets != null && Math.abs(base.resets - model.resets) < 60)
         return periodLabel(model.minutes) + ' 한도의 ' + percent(model.share);
     return model.resets != null ? localTime(model.resets) + ' 초기화' : '초기화 —';
-}
-
-function modelFlags(view) {
-    const ahead = aheadModels(view);
-    if (!ahead.length) return null;
-    const flags = box(false, 'aut-model-flags');
-    flags.y_align = center;
-    for (const model of ahead)
-        flags.add_child(label(model.name.charAt(0).toUpperCase(), 'aut-model-warn'));
-    return flags;
 }
 
 function staleClock(size) {
@@ -121,24 +111,13 @@ function stackedReadings(view, vertical, thickness) {
         amount.x_expand = true;
         amount.x_align = Clutter.ActorAlign.END;
         layout.attach(new St.Bin({style_class: 'aut-stack-value', child: amount}), 1, row, 1, 1);
-        layout.attach(label(stale && value !== null ? '*' : '', 'aut-stack-marker'), 2, row, 1, 1);
-        const flags = minutes === 10080 && modelFlags(view);
-        if (flags) layout.attach(flags, 3, row, 1, 1);
-    }
+        layout.attach(label(stale && value !== null ? '*' : '', 'aut-stack-marker'), 2, row, 1, 1);    }
     return grid;
 }
 
 export function panelService(gicon, key, view, mode, vertical, thickness) {
-    if (mode === 'rings') {
-        const ring = rings(gicon, key, view, Math.max(16, Math.min(40, thickness - 4)));
-        const flags = modelFlags(view);
-        if (!flags) return ring;
-        const group = box(vertical, 'aut-model-ring');
-        group.y_align = center;
-        group.add_child(ring);
-        group.add_child(flags);
-        return group;
-    }
+    if (mode === 'rings')
+        return rings(gicon, key, view, Math.max(16, Math.min(40, thickness - 4)));
     const size = Math.min(22, Math.max(14, thickness - 6));
     const group = box(vertical, mode === 'stacked' ? 'aut-service' : 'aut-capsule');
     group.y_align = center;
@@ -164,8 +143,6 @@ export function panelService(gicon, key, view, mode, vertical, thickness) {
         group.add_child(label(amount, 'aut-amount'));
     }
     if (!amounts.length) group.add_child(label('—', 'aut-amount'));
-    const flags = modelFlags(view);
-    if (flags) group.add_child(flags);
     return group;
 }
 

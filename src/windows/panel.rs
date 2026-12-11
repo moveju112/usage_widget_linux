@@ -306,9 +306,8 @@ impl Surface {
                         .map(|part| canvas.bold.width(canvas.graphics, part))
                         .sum::<f32>()
                         + (parts.len() - 1) as f32 * separator_width;
-                    let flags_width = canvas.flags_width(&service.flags);
                     let size = (height - 6.0).clamp(14.0, 18.0);
-                    let width = 6.0 + size + 4.0 + values_width + flags_width + 6.0;
+                    let width = 6.0 + size + 4.0 + values_width + 6.0;
                     let capsule_height = (height - 2.0).min(22.0);
                     canvas.rounded(
                         left,
@@ -330,18 +329,11 @@ impl Surface {
                         }
                         x += canvas.text(&canvas.bold, value, x, middle, canvas.foreground);
                     }
-                    canvas.flags(&service.flags, x, middle);
                     x = left + width + 6.0;
                     continue;
                 }
             }
-            let flag_y = if frame.mode == 1 {
-                middle * 1.5
-            } else {
-                middle
-            };
-            canvas.flags(&service.flags, x, flag_y);
-            x += canvas.flags_width(&service.flags) + 6.0;
+            x += 6.0;
         }
         unsafe { GdipFlush(graphics.ptr, FlushIntentionSync) };
         let width = ((x - 2.0) * scale).ceil() as i32;
@@ -604,24 +596,6 @@ impl Canvas {
             }
         }
     }
-
-    fn flags_width(&self, flags: &str) -> f32 {
-        flags
-            .chars()
-            .map(|flag| self.bold.width(self.graphics, &flag.to_string()) + 6.0)
-            .sum()
-    }
-
-    fn flags(&self, flags: &str, mut x: f32, y: f32) {
-        for flag in flags.chars() {
-            let flag = flag.to_string();
-            let width = self.bold.width(self.graphics, &flag) + 4.0;
-            x += 2.0;
-            self.rounded(x, y - 7.0, width, 14.0, 4.0, 0xffe5a50a);
-            self.text(&self.bold, &flag, x + 2.0, y, 0xff241f31);
-            x += width;
-        }
-    }
 }
 
 fn brush(color: u32) -> Option<Resource<GpBrush>> {
@@ -649,12 +623,10 @@ mod tests {
                     PanelService {
                         values: [Some(99.9), Some(0.01)],
                         stale: [true, false],
-                        flags: "F".into(),
                     },
                     PanelService {
                         values: [None, Some(100.0)],
                         stale: [false; 2],
-                        flags: String::new(),
                     },
                 ],
                 colors: Colors {

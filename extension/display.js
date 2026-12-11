@@ -67,12 +67,6 @@ export function modelReadings(view, minutes) {
     return (view.models ?? []).filter(m => m.minutes === minutes);
 }
 
-// The panel flags a model only when it is closer to its own limit than the shared weekly value shows.
-export function aheadModels(view) {
-    const weekly = reading(view, 10080).value;
-    return weekly === null ? [] : modelReadings(view, 10080).filter(m => m.percent > weekly);
-}
-
 export function inlineAmounts(view) {
     return panelPeriods.map(minutes => reading(view, minutes).value)
         .filter(value => value !== null).map(percent);

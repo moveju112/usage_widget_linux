@@ -62,6 +62,11 @@ fn run() -> io::Result<()> {
         "hub-disconnect" => hub::disconnect(),
         "hub-setup" => publish(&hub::setup(&hub::read_setup()?, &AtomicBool::new(false))?),
         "hub-register" => hub::register(),
+        "hub-runner" => match env::args().nth(2).as_deref() {
+            Some("on") => hub::request_runner(true),
+            Some("off") => hub::request_runner(false),
+            _ => Err(io::Error::other("사용법: hub-runner on|off")),
+        },
         "hub-http" => {
             let port = match env::args().nth(2) {
                 None => 8787,
@@ -145,11 +150,11 @@ fn run() -> io::Result<()> {
         "install" | "start" | "uninstall" => install::run(&action),
         #[cfg(target_os = "linux")]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray install | start | uninstall | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-setup | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-http [PORT] | hub-invite [--runner] | hub-revoke DEVICE | hub-sync | hub-watch | hub-disconnect",
+            "사용법: ai-usage-tray install | start | uninstall | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-setup | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-http [PORT] | hub-invite [--runner] | hub-revoke DEVICE | hub-runner on|off | hub-sync | hub-watch | hub-disconnect",
         )),
         #[cfg(windows)]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-setup | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-http [PORT] | hub-invite [--runner] | hub-revoke DEVICE | hub-sync | hub-watch | hub-disconnect | --version]",
+            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-setup | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-http [PORT] | hub-invite [--runner] | hub-revoke DEVICE | hub-runner on|off | hub-sync | hub-watch | hub-disconnect | --version]",
         )),
     }
 }

@@ -113,6 +113,14 @@ pub(super) fn runner(dir: &Path) -> io::Result<Option<String>> {
     Ok(account(&registry(dir)?["runner"]).map(str::to_owned))
 }
 
+pub(super) fn clear_runner(dir: &Path) -> io::Result<()> {
+    let mut state = registry(dir)?;
+    if state.as_object_mut().unwrap().remove("runner").is_some() {
+        write(&dir.join("https.json"), &state)?;
+    }
+    Ok(())
+}
+
 fn hub_lock(dir: &Path) -> io::Result<fs::File> {
     fs::create_dir_all(dir)?;
     relay::locked(&dir.join("lock"))
@@ -186,6 +194,9 @@ fn handle(dir: &Path, request: &Value, pair: bool) -> Result<Value, StatusCode> 
         {
             return Err(StatusCode::CONFLICT);
         }
+        state["runner"] = device.clone().into();
+    } else if designated_runner(dir).map_err(internal)?.is_none() {
+        // The first device keeps scheduled calls running until the user moves the role.
         state["runner"] = device.clone().into();
     }
     state["devices"][&device] = true.into();

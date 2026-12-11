@@ -59,6 +59,8 @@ const ACTION_LAYOUT: u32 = 17;
 const LAST_DISPLAY_ACTION: u32 = ACTION_LAYOUT + 4;
 const ACTION_HUB_SSH: u32 = 22;
 const ACTION_HUB_HTTPS: u32 = 23;
+const ACTION_HUB_RUNNER: u32 = 24;
+const ACTION_HUB_DISCONNECT: u32 = 25;
 
 struct App {
     input: mpsc::Sender<Event>,
@@ -235,6 +237,17 @@ struct Menu {
     display: view::Display,
 }
 
+fn runner_text(scheduling: &str) -> &'static str {
+    match scheduling {
+        "runner" => "이 기기가 예약 호출과 주간 자동 깨우기를 맡고 있어.",
+        "standby" => "다른 기기가 예약을 맡고 있어. 켜면 이 기기로 옮겨.",
+        "offline" => "허브 연결 안 됨 · 다시 연결될 때까지 예약 호출을 쉬어.",
+        "claiming" => "이 기기로 옮기는 중 · 허브와 다음 동기화 때 적용돼.",
+        "releasing" => "예약 실행을 넘기는 중 · 허브와 다음 동기화 때 적용돼.",
+        _ => "허브에 연결하지 않아 이 기기에서 예약을 실행해.",
+    }
+}
+
 fn calling(state: &Value) -> bool {
     state["schedule"]["status"] == "running"
         || state["claudeSchedule"]["status"] == "running"
@@ -246,78 +259,136 @@ fn show_menu(window: HWND, info: &Menu, point: POINT) -> u32 {
     if menu.is_null() {
         return 0;
     }
-    let append = |flags, id, text: &str| {
-        let text = wide(&text.replace('&', "&&"));
-        unsafe { AppendMenuW(menu, flags, id as usize, text.as_ptr()) };
-    };
+    let append = |flags, id, text: &str| add(menu, flags, id, text);
     let check = |status| MF_STRING | if status { MF_CHECKED } else { MF_UNCHECKED };
-    append(MF_STRING, ACTION_EVENT_PATH, "Claude 사용량 파일 또는 폴더");
-    for (provider, action) in [
-        (Provider::Claude, ACTION_CLAUDE_SCHEDULE),
-        (Provider::Codex, ACTION_CODEX_SCHEDULE),
-    ] {
-        append(MF_STRING, action, &format!("{} 예약 설정", provider.name()));
-        for line in view::schedule(&info.state[provider.state_key()], provider.name()) {
-            append(MF_STRING | MF_DISABLED, 0, &line);
+    let look = unsafe { CreatePopupMenu() };
+    if !look.is_null() {
+        add(
+            look,
+            check(info.widget),
+            ACTION_WIDGET,
+            "작업표시줄에 사용량 표시",
+        );
+        for (title, base, selected, choices) in [
+            (
+                "작업표시줄 위치",
+                ACTION_POSITION,
+                usize::from(!info.display.left),
+                &["왼쪽", "오른쪽"][..],
+            ),
+            (
+                "표시 방식",
+                ACTION_PANEL,
+                info.display.panel,
+                &["한 줄형", "두 줄형", "이중 링형"][..],
+            ),
+            (
+                "상세 메뉴 모양",
+                ACTION_LAYOUT,
+                info.display.layout,
+                &[
+                    "패널 방식에 맞춤",
+                    "목록형",
+                    "1안 · 서비스별 게이지",
+                    "나란히 비교",
+                    "3안 · 이중 링 카드",
+                ][..],
+            ),
+        ] {
+            submenu(
+                look,
+                title,
+                choices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| (check(index == selected), base + index as u32, *text)),
+            );
         }
+        attach(menu, look, "모양");
     }
-    submenu(
-        menu,
-        "허브 연결",
-        [
-            (MF_STRING, ACTION_HUB_SSH, "SSH"),
-            (MF_STRING, ACTION_HUB_HTTPS, "HTTPS"),
-        ],
-    );
-    append(
-        check(info.widget),
-        ACTION_WIDGET,
-        "작업표시줄에 사용량 표시",
-    );
-    for (title, base, selected, choices) in [
-        (
-            "작업표시줄 위치",
-            ACTION_POSITION,
-            usize::from(!info.display.left),
-            &["왼쪽", "오른쪽"][..],
-        ),
-        (
-            "표시 방식",
-            ACTION_PANEL,
-            info.display.panel,
-            &["한 줄형", "두 줄형", "이중 링형"][..],
-        ),
-        (
-            "상세 메뉴 모양",
-            ACTION_LAYOUT,
-            info.display.layout,
-            &[
-                "패널 방식에 맞춤",
-                "목록형",
-                "1안 · 서비스별 게이지",
-                "나란히 비교",
-                "3안 · 이중 링 카드",
-            ][..],
-        ),
-    ] {
+    let hub = &info.state["hub"];
+    let scheduling = hub["scheduling"].as_str().unwrap_or("local");
+    let plan = unsafe { CreatePopupMenu() };
+    if !plan.is_null() {
+        // Only the device that runs schedules may change them, so the others show them as unavailable.
+        let schedules = if matches!(scheduling, "local" | "runner") {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        add(
+            plan,
+            check(scheduling == "local" || hub["designated"] == true)
+                | if scheduling == "local" { MF_GRAYED } else { 0 },
+            ACTION_HUB_RUNNER,
+            "이 기기에서 예약 실행",
+        );
+        add(plan, MF_STRING | MF_DISABLED, 0, runner_text(scheduling));
+        add(plan, MF_SEPARATOR, 0, "");
+        for (provider, action) in [
+            (Provider::Claude, ACTION_CLAUDE_SCHEDULE),
+            (Provider::Codex, ACTION_CODEX_SCHEDULE),
+        ] {
+            add(
+                plan,
+                schedules,
+                action,
+                &format!("{} 예약 설정", provider.name()),
+            );
+            for line in view::schedule(&info.state[provider.state_key()], provider.name()) {
+                add(plan, MF_STRING | MF_DISABLED, 0, &line);
+            }
+        }
+        add(plan, MF_SEPARATOR, 0, "");
+        add(
+            plan,
+            check(weekly::enabled().unwrap_or(false)) | (schedules & MF_GRAYED),
+            ACTION_WEEKLY,
+            "Codex 주간 초기화 시 자동 깨우기",
+        );
+        attach(menu, plan, "예약");
+    }
+    if hub["transport"] == "local" {
+        // The hub host shares its own usage and has no connection to remove.
         submenu(
             menu,
-            title,
-            choices
-                .iter()
-                .enumerate()
-                .map(|(index, text)| (check(index == selected), base + index as u32, *text)),
+            "허브 연결",
+            [(MF_STRING | MF_DISABLED, 0, "이 기기가 허브")],
+        );
+    } else if let Some(transport) = hub["transport"].as_str() {
+        let status = format!(
+            "{} 연결됨 · {}{}",
+            if transport == "https" { "HTTPS" } else { "SSH" },
+            hub["address"].as_str().unwrap_or_default(),
+            if hub["online"] == true {
+                ""
+            } else {
+                " · 연결 안 됨"
+            }
+        );
+        submenu(
+            menu,
+            "허브 연결",
+            [
+                (MF_STRING | MF_DISABLED, 0, status.as_str()),
+                (MF_STRING, ACTION_HUB_DISCONNECT, "연결 해제"),
+            ],
+        );
+    } else {
+        submenu(
+            menu,
+            "허브 연결",
+            [
+                (MF_STRING, ACTION_HUB_SSH, "SSH"),
+                (MF_STRING, ACTION_HUB_HTTPS, "HTTPS"),
+            ],
         );
     }
+    append(MF_STRING, ACTION_EVENT_PATH, "Claude 사용량 파일 또는 폴더");
     append(
         check(startup::enabled().unwrap_or(false)),
         ACTION_STARTUP,
         "로그인할 때 실행",
-    );
-    append(
-        check(weekly::enabled().unwrap_or(false)),
-        ACTION_WEEKLY,
-        "Codex 주간 초기화 시 자동 깨우기",
     );
     append(MF_SEPARATOR, 0, "");
     append(check(info.auto_update), ACTION_AUTO_UPDATE, "자동 업데이트");
@@ -353,16 +424,13 @@ fn show_menu(window: HWND, info: &Menu, point: POINT) -> u32 {
     }
 }
 
-fn submenu<'a>(menu: HMENU, title: &str, rows: impl IntoIterator<Item = (u32, u32, &'a str)>) {
+fn add(menu: HMENU, flags: u32, id: u32, text: &str) {
+    let text = wide(&text.replace('&', "&&"));
+    unsafe { AppendMenuW(menu, flags, id as usize, text.as_ptr()) };
+}
+
+fn attach(menu: HMENU, child: HMENU, title: &str) {
     unsafe {
-        let child = CreatePopupMenu();
-        if child.is_null() {
-            return;
-        }
-        for (flags, id, text) in rows {
-            let text = wide(&text.replace('&', "&&"));
-            AppendMenuW(child, flags, id as usize, text.as_ptr());
-        }
         if AppendMenuW(
             menu,
             MF_POPUP | MF_STRING,
@@ -373,6 +441,17 @@ fn submenu<'a>(menu: HMENU, title: &str, rows: impl IntoIterator<Item = (u32, u3
             DestroyMenu(child);
         }
     }
+}
+
+fn submenu<'a>(menu: HMENU, title: &str, rows: impl IntoIterator<Item = (u32, u32, &'a str)>) {
+    let child = unsafe { CreatePopupMenu() };
+    if child.is_null() {
+        return;
+    }
+    for (flags, id, text) in rows {
+        add(child, flags, id, text);
+    }
+    attach(menu, child, title);
 }
 
 fn handle_menu(window: HWND, app: &RefCell<App>, mut point: POINT) {
@@ -423,6 +502,9 @@ fn handle_menu(window: HWND, app: &RefCell<App>, mut point: POINT) {
             ACTION_CLAUDE_SCHEDULE => preferences::schedule(window, Provider::Claude),
             _ => preferences::schedule(window, Provider::Codex),
         },
+        ACTION_HUB_RUNNER => crate::hub::request_runner(info.state["hub"]["designated"] != true)
+            .map(|()| app.borrow_mut().restart = true),
+        ACTION_HUB_DISCONNECT => crate::hub::disconnect().map(|()| app.borrow_mut().restart = true),
         ACTION_HUB_SSH | ACTION_HUB_HTTPS => preferences::hub(window, action == ACTION_HUB_HTTPS)
             .map(|connected| {
                 if connected {

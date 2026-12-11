@@ -10,6 +10,8 @@ pub(super) fn openssh(tool: &str) -> io::Result<Command> {
     ))
 }
 
+const REGISTER_COMMAND: &str = "ai-usage-tray hub-register || .local/share/gnome-shell/extensions/ai-usage-tray@local/ai-usage-tray hub-register";
+
 fn ssh_config(host: &str, runner: bool, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
     if !relay::valid_host(host) {
         return Err(io::Error::other(
@@ -53,7 +55,8 @@ fn ssh_config(host: &str, runner: bool, dir: &Path, cancel: &AtomicBool) -> io::
         "-oConnectTimeout=5",
         "--",
         &host,
-        "ai-usage-tray hub-register",
+        // A non-interactive SSH login skips profile files that add per-user PATH entries.
+        REGISTER_COMMAND,
     ]);
     let device = hash(&public);
     let reply = request_json(
@@ -163,7 +166,8 @@ pub fn register() -> io::Result<()> {
         file.write_all(format!("{prefix}{line}\n").as_bytes())?;
         file.sync_all()?;
     }
-    if input["runner"] == true {
+    // The first device keeps scheduled calls running until the user moves the role.
+    if input["runner"] == true || designated_runner(&dir)?.is_none() {
         claim_runner(&dir, &device)?;
     }
     crate::publish(&json!({"version":1,"device":device}))

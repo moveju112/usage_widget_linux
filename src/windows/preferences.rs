@@ -287,9 +287,7 @@ fn set_connecting(window: HWND, fields: usize, busy: bool) {
 
 fn connect_hub(fields: &[Input], cancel: &AtomicBool) -> io::Result<()> {
     let request = match fields {
-        [Input::Text(address), Input::Check(runner)] => {
-            json!({"transport":"ssh","address":address,"runner":runner})
-        }
+        [Input::Text(address)] => json!({"transport":"ssh","address":address}),
         [Input::Text(address), Input::Secret(code)] => {
             json!({"transport":"https","address":address,"code":code})
         }
@@ -356,10 +354,7 @@ pub(super) fn hub(owner: HWND, https: bool) -> io::Result<bool> {
     } else {
         (
             "SSH 허브 연결",
-            vec![
-                ("SSH 주소 (계정@호스트)", Input::Text(String::new())),
-                ("이 기기에서 예약 실행", Input::Check(false)),
-            ],
+            vec![("SSH 주소 (계정@호스트)", Input::Text(String::new()))],
         )
     };
     show(
@@ -525,13 +520,15 @@ mod tests {
                             let style = unsafe { GetWindowLongW(next, GWL_STYLE) };
                             let positioned = unsafe { GetWindowRect(button, &mut bounds) != 0 };
                             unsafe { PostMessageW(dialog, WM_CLOSE, 0, 0) };
-                            assert!(!address.is_null() && !next.is_null());
+                            assert!(!address.is_null() && next.is_null() != https);
                             assert!(
                                 positioned
                                     && bounds.right > bounds.left
                                     && bounds.bottom > bounds.top
                             );
-                            assert_eq!(style & ES_PASSWORD != 0, https);
+                            if https {
+                                assert!(style & ES_PASSWORD != 0);
+                            }
                             return;
                         }
                     }

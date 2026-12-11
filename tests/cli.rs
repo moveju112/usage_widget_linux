@@ -1535,17 +1535,21 @@ fn ssh_hub_button_registers_once_and_preserves_the_connection_on_failure() {
     let authorized = hub.path("home/.ssh/authorized_keys");
     fs::create_dir_all(authorized.parent().unwrap()).unwrap();
     fs::write(&authorized, b"# existing entry").unwrap();
+    // The hub's PATH lacks the program, as in a non-interactive SSH login to a GNOME install.
+    let installed = hub.path("home/.local/share/gnome-shell/extensions/ai-usage-tray@local");
+    fs::create_dir_all(&installed).unwrap();
+    std::os::unix::fs::symlink(BIN, installed.join("ai-usage-tray")).unwrap();
     client.fake("ssh", &format!(r#"
 export HOME='{}'
 case "$*" in
   *' denied '* ) exit 255 ;;
-  *' ai-usage-tray hub-register') exec '{}' hub-register ;;
+  *' hub-register') for command; do :; done; cd "$HOME" && exec sh -c "$command" ;;
   *' ai-usage-tray-hub')
     device=$(awk '/hub-exchange/ {{ for (i=1; i<NF; i++) if ($i=="hub-exchange") print $(i+1) }}' '{}')
     exec '{}' hub-exchange "$device" '{}'
     ;;
   *) exit 2 ;;
-esac"#, hub.path("home").display(), BIN, authorized.display(), BIN, state.display()));
+esac"#, hub.path("home").display(), authorized.display(), BIN, state.display()));
     let setup = |address| {
         input(
             client.command(BIN).arg("hub-setup"),

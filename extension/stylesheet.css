@@ -31,8 +31,6 @@
 .aut-meter-number.aut-model { font-size: 1.05em; }
 .aut-number.aut-model { font-size: 0.95em; }
 .aut-track-model { height: 3px; }
-.aut-model-flags, .aut-model-ring { spacing: 2px; }
-.aut-model-warn { font-size: 0.72em; font-weight: bold; color: #241f31; background-color: #e5a50a; border-radius: 4px; padding: 0 3px; }
 
 .aut-panel, .aut-service { spacing: 6px; }
 .aut-capsule { spacing: 4px; padding: 1px 6px; border-radius: 6px; background-color: rgba(128,128,128,0.18); }

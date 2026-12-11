@@ -39,6 +39,23 @@ fn cache_file() -> PathBuf {
     cache().join("hub.json")
 }
 
+// A local request to take or hand back the hub's schedule runner role. It stays until the hub
+// reports the requested role, so an offline or interrupted toggle converges on a later sync.
+fn runner_request_file() -> PathBuf {
+    schedule::config_dir().join("hub-runner.json")
+}
+
+fn runner_request() -> Option<bool> {
+    json_file(&runner_request_file()).and_then(|value| value["runner"].as_bool())
+}
+
+pub fn request_runner(on: bool) -> io::Result<()> {
+    if Client::load().and_then(|hub| hub.endpoint).is_none() {
+        return Err(io::Error::other("허브에 먼저 연결해줘."));
+    }
+    write(&runner_request_file(), &json!({"runner":on}))
+}
+
 fn write(path: &Path, value: &Value) -> io::Result<()> {
     fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
     atomic(path, &serde_json::to_vec(value)?, 0o600)
@@ -278,6 +295,19 @@ fn key_entry(pair: &Value) -> io::Result<(String, String)> {
     ))
 }
 
+// The latest device that asks for the runner role takes it over, so one toggle moves it.
+fn set_runner(dir: &Path, device: &str, on: bool) -> io::Result<()> {
+    if on == (designated_runner(dir)?.as_deref() == Some(device)) {
+        return Ok(());
+    }
+    if on {
+        write(&dir.join("runner.json"), &json!({"device":device}))?;
+    } else {
+        remove_file(&dir.join("runner.json"))?;
+    }
+    https::clear_runner(dir)
+}
+
 fn claim_runner(dir: &Path, device: &str) -> io::Result<()> {
     match designated_runner(dir)?.as_deref() {
         None => write(&dir.join("runner.json"), &json!({"device":device})),
@@ -306,11 +336,28 @@ pub fn receive(device: &str, dir: &Path) -> io::Result<Value> {
     exchange_locked(device, dir, &request)
 }
 
+fn local_device() -> String {
+    hash("ai-usage-tray/hub-host/v1")
+}
+
+// The hub host joins like the first remote device: it takes the schedule role only when it
+// has never synced and nobody holds the role, so a later hand-off is never taken back.
+fn exchange_local(dir: &Path, device: &str, mut request: Value, first: bool) -> io::Result<Value> {
+    let _lock = relay::locked(&dir.join("lock"))?;
+    if first && request["runner"].is_null() && designated_runner(dir)?.is_none() {
+        request["runner"] = true.into();
+    }
+    exchange_locked(device, dir, &request)
+}
+
 fn exchange_locked(device: &str, dir: &Path, request: &Value) -> io::Result<Value> {
     let file = dir.join("usage.json");
     let old = schedule::read_optional(&file)?;
     let current = if old.is_null() { json!({}) } else { old };
     let next = payload(&current, request, now())?;
+    if let Some(on) = request["runner"].as_bool() {
+        set_runner(dir, device, on)?;
+    }
     let runner = designated_runner(dir)?;
     if next != current {
         write(&file, &next)?;
@@ -335,6 +382,7 @@ pub fn connect(args: &[OsString]) -> io::Result<()> {
 
 pub fn disconnect() -> io::Result<()> {
     remove_file(&config_file())?;
+    remove_file(&runner_request_file())?;
     remove_file(&cache_file())
 }
 
@@ -348,6 +396,8 @@ pub struct Endpoint {
 enum Transport {
     Ssh { host: String, key: PathBuf },
     Https { url: String, credential: String },
+    // The hub's own tray writes to the hub store directly, so it needs no SSH key for itself.
+    Local,
 }
 
 impl Endpoint {
@@ -368,6 +418,7 @@ impl Endpoint {
                 }
                 Transport::Ssh { host, key }
             }
+            Some("local") if device == local_device() => Transport::Local,
             Some("https") => {
                 let url = https::origin(cfg["url"].as_str()?)?;
                 let credential = account(&cfg["credential"])?;
@@ -384,8 +435,26 @@ impl Endpoint {
         Some(Self { transport, device })
     }
 
+    fn describe(&self) -> Value {
+        match &self.transport {
+            Transport::Ssh { host, .. } => json!({"transport":"ssh","address":host}),
+            Transport::Https { url, .. } => json!({"transport":"https","address":url}),
+            Transport::Local => json!({"transport":"local","address":"이 기기"}),
+        }
+    }
+
     pub fn exchange(&self, samples: &Samples, cancel: &AtomicBool) -> Option<Value> {
-        self.request(samples.request(), cancel)
+        let mut request = samples.request();
+        let wanted = runner_request();
+        if let Some(on) = wanted {
+            request["runner"] = on.into();
+        }
+        let reply = self.request(request, cancel)?;
+        // A toggle made during this exchange is kept for the next one.
+        if wanted.is_some_and(|on| reply["runner"] == on) && runner_request() == wanted {
+            let _ = remove_file(&runner_request_file());
+        }
+        Some(reply)
     }
 
     fn request(&self, request: Value, cancel: &AtomicBool) -> Option<Value> {
@@ -402,6 +471,10 @@ impl Endpoint {
                 cancel,
             )
             .ok()?,
+            Transport::Local => {
+                let first = !cache_file().exists();
+                exchange_local(&state_folder(), &self.device, request, first).ok()?
+            }
         };
         normalize_reply(&reply, &self.device)
     }
@@ -437,6 +510,10 @@ pub struct Client {
 impl Client {
     pub fn load() -> Option<Self> {
         let cfg = match schedule::read_optional(&config_file()) {
+            // A device that hosts the hub joins it without a saved connection.
+            Ok(cfg) if cfg.is_null() && state_folder().is_dir() => {
+                json!({"version":1,"transport":"local","device":local_device()})
+            }
             Ok(cfg) if cfg.is_null() => return None,
             Ok(cfg) => cfg,
             Err(_) => Value::Null,
@@ -503,8 +580,22 @@ impl Client {
         let time = self
             .synced
             .and_then(|at| DateTime::<Utc>::from_timestamp_secs(at as i64));
+        let designated = self.reply["runner"] == true;
+        let request = runner_request();
+        let scheduling = match request {
+            Some(true) => "claiming",
+            Some(false) => "releasing",
+            None if !self.online => "offline",
+            None if designated => "runner",
+            None => "standby",
+        };
         state["hub"] = json!({"online":self.online,"synced":self.synced,
-            "runner":self.online && self.reply["runner"] == true,"accountMismatch":mismatch});
+            "runner":self.online && designated,"designated":request.unwrap_or(designated),
+            "scheduling":scheduling,"accountMismatch":mismatch});
+        if let Some(endpoint) = &self.endpoint {
+            state["hub"]["transport"] = endpoint.describe()["transport"].clone();
+            state["hub"]["address"] = endpoint.describe()["address"].clone();
+        }
         let mut notice = match (self.endpoint.is_some(), self.online) {
             (false, _) => "허브 설정 오류".into(),
             (true, true) => "허브 연결됨".to_owned(),
@@ -530,6 +621,91 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_requests_move_and_release_the_role() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let request = |runner: Option<bool>| {
+            let mut value = json!({"version":1,"providers":{}});
+            if let Some(on) = runner {
+                value["runner"] = on.into();
+            }
+            value
+        };
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+        assert_eq!(
+            exchange_locked(&first, dir, &request(Some(true))).unwrap()["runner"],
+            true
+        );
+        // A request without the field leaves the role alone, as from an older client.
+        assert_eq!(
+            exchange_locked(&second, dir, &request(None)).unwrap()["runner"],
+            false
+        );
+        assert_eq!(
+            exchange_locked(&second, dir, &request(Some(true))).unwrap()["runner"],
+            true
+        );
+        assert_eq!(
+            exchange_locked(&first, dir, &request(None)).unwrap()["runner"],
+            false
+        );
+        // Releasing a role held by another device does not take it away.
+        assert_eq!(
+            exchange_locked(&first, dir, &request(Some(false))).unwrap()["runner"],
+            false
+        );
+        assert_eq!(designated_runner(dir).unwrap(), Some(second.clone()));
+        assert_eq!(
+            exchange_locked(&second, dir, &request(Some(false))).unwrap()["runner"],
+            false
+        );
+        assert_eq!(designated_runner(dir).unwrap(), None);
+    }
+
+    #[test]
+    fn hub_host_shares_its_usage_and_claims_only_an_unheld_role() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let at = now() - 60.0;
+        let claude = "c".repeat(64);
+        let host = local_device();
+        let remote = "a".repeat(64);
+        let sample = json!({"version":1,"providers":{"claude":{"account":claude,"usage":{
+            "received":at,"windows":[{"minutes":300,"percent":12,"resets":at + 3600.0}]}}}});
+        let reply = exchange_local(dir, &host, sample.clone(), true).unwrap();
+        assert_eq!(reply["runner"], true);
+        let shared = exchange_locked(&remote, dir, &json!({"version":1,"providers":{}})).unwrap();
+        assert_eq!(shared["providers"]["claude"]["account"], claude.as_str());
+        assert_eq!(
+            shared["providers"]["claude"]["usage"]["windows"][0]["percent"],
+            12
+        );
+        // Once the role is handed off or released, later syncs never take it back.
+        exchange_locked(
+            &remote,
+            dir,
+            &json!({"version":1,"providers":{},"runner":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            exchange_local(dir, &host, sample.clone(), true).unwrap()["runner"],
+            false
+        );
+        exchange_locked(
+            &remote,
+            dir,
+            &json!({"version":1,"providers":{},"runner":false}),
+        )
+        .unwrap();
+        assert_eq!(
+            exchange_local(dir, &host, sample, false).unwrap()["runner"],
+            false
+        );
+        assert_eq!(designated_runner(dir).unwrap(), None);
+    }
 
     #[test]
     fn newer_observations_replace_only_the_matching_period_or_model() {

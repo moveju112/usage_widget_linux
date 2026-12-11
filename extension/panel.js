@@ -69,6 +69,8 @@ export class Panel {
         const reload = Gio.SimpleAction.new_stateful('reload', null, textState('수집 시작 중'));
         reload.connect('activate', () => this._restartWorker());
         this._actions.add_action(reload);
+        // Preferences read the hub connection and schedule runner role as JSON.
+        this._actions.add_action(Gio.SimpleAction.new_stateful('hub', null, textState('')));
         for (const [key] of names) {
             const status = Gio.SimpleAction.new_stateful(key, null, textState('예약 상태 확인 중'));
             status.set_enabled(false);
@@ -288,6 +290,11 @@ export class Panel {
             }
             this._actions.lookup_action(key).set_state(textState(description));
         }
+        const hub = this._state.hub;
+        const hubText = JSON.stringify(hub ? {scheduling: hub.scheduling, designated: hub.designated,
+            online: hub.online, transport: hub.transport, address: hub.address} : {scheduling: 'local'});
+        const hubAction = this._actions.lookup_action('hub');
+        if (hubAction.get_state().deepUnpack() !== hubText) hubAction.set_state(textState(hubText));
         this._notice.text = this._state.notice ?? '';
         this._notice.visible = Boolean(this._state.notice);
         // An interrupted scheduled call is never replayed, so reloading waits for it to finish.

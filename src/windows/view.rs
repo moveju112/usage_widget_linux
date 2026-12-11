@@ -217,7 +217,7 @@ impl DetailService {
                 } else if base["resets"].as_f64().is_some_and(|at| at <= now) {
                     "초기화 후 새 값 대기".into()
                 } else if windows.is_empty() {
-                    "—".into()
+                    String::new()
                 } else {
                     "한도 미제공".into()
                 },

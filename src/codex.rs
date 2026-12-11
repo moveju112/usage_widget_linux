@@ -3,6 +3,7 @@ use crate::{
     schedule::{Call, weekly::Reset},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
@@ -39,7 +40,23 @@ struct Rpc {
 
 enum ModelCall {
     Scheduled(Call),
-    WeeklyWake(Reset),
+    WeeklyWake(Reset, Option<String>),
+}
+
+fn hub_account(response: &Value) -> Option<String> {
+    if response["account"]["type"] != "chatgpt" {
+        return None;
+    }
+    let user = response["userId"].as_str()?.trim();
+    let workspace = response["workspaceRouting"]["chatgptAccountId"]
+        .as_str()?
+        .trim();
+    (!user.is_empty() && !workspace.is_empty()).then(|| {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("ai-usage-tray/codex/v1/{workspace}\n{user}"))
+        )
+    })
 }
 
 enum Failure {
@@ -106,8 +123,13 @@ impl Rpc {
             return Ok(msg["result"].take());
         }
     }
-    fn initialize(&mut self) -> Result<(), Failure> {
-        self.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"ai_usage_tray","title":"AI Usage Tray","version":"1.0"},"capabilities":{}}}))?;
+    fn initialize(&mut self, identify: bool) -> Result<(), Failure> {
+        let capabilities = if identify {
+            json!({"experimentalApi":true})
+        } else {
+            json!({})
+        };
+        self.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"ai_usage_tray","title":"AI Usage Tray","version":"1.0"},"capabilities":capabilities}}))?;
         self.response(1)?;
         self.send(json!({"method":"initialized","params":{}}))
     }
@@ -155,24 +177,38 @@ impl Rpc {
         }
         Ok(best.map(|(_, id)| id))
     }
+    fn account(&mut self, id: i64) -> Result<Value, Failure> {
+        self.send(json!({"id":id,"method":"account/read","params":{"refreshToken":false}}))?;
+        self.response(id)
+    }
+
     fn model_call(&mut self, call: &ModelCall, cwd: &std::path::Path) -> Result<Value, Failure> {
-        self.send(json!({"id":2,"method":"account/read","params":{"refreshToken":false}}))?;
-        if self.response(2)?["account"]["type"] != "chatgpt" {
+        let expected = match call {
+            ModelCall::Scheduled(call) => call.hub_account.as_deref(),
+            ModelCall::WeeklyWake(_, expected) => expected.as_deref(),
+        };
+        let account = self.account(2)?;
+        if account["account"]["type"] != "chatgpt" {
             return Err(Failure::Login);
+        }
+        if let Some(expected) = expected
+            && hub_account(&account).as_deref() != Some(expected)
+        {
+            return Ok(empty("scheduled", "changed"));
         }
         self.send(json!({"id":5,"method":"account/rateLimits/read","params":{}}))?;
         let limits = windows(&self.response(5)?);
         if limits.iter().any(exhausted) {
             return Ok(empty("scheduled", "limited"));
         }
-        if let ModelCall::WeeklyWake(reset) = call
+        if let ModelCall::WeeklyWake(reset, _) = call
             && !reset.still_empty(&limits)
         {
             return Ok(empty("scheduled", "changed"));
         }
         let requested = match call {
             ModelCall::Scheduled(call) => &call.model,
-            ModelCall::WeeklyWake(_) => "",
+            ModelCall::WeeklyWake(_, _) => "",
         };
         let model = if requested.is_empty() {
             let Some(id) = self.latest_luna()? else {
@@ -198,10 +234,15 @@ impl Rpc {
         let thread = started["thread"]["id"].as_str().ok_or(Failure::Protocol)?;
         let skipped = match call {
             ModelCall::Scheduled(call) => call.skipped(),
-            ModelCall::WeeklyWake(reset) => reset.skipped(),
+            ModelCall::WeeklyWake(reset, _) => reset.skipped(),
         };
         if let Some(status) = skipped {
             return Ok(empty("scheduled", status));
+        }
+        if let Some(expected) = expected
+            && hub_account(&self.account(7)?).as_deref() != Some(expected)
+        {
+            return Ok(empty("scheduled", "changed"));
         }
         let sent_at = now().ceil() as i64;
         self.send(json!({"id":4,"method":"turn/start","params":{
@@ -236,8 +277,7 @@ impl Rpc {
         self.send(json!({"id":2,"method":"account/rateLimits/read","params":{}}))?;
         let result = match self.response(2) {
             Err(Failure::Remote) => {
-                self.send(json!({"id":3,"method":"account/read","params":{"refreshToken":false}}))?;
-                let account = self.response(3)?;
+                let account = self.account(3)?;
                 if account["account"].is_null() && account["requiresOpenaiAuth"] != false {
                     return Err(Failure::Login);
                 }
@@ -259,13 +299,30 @@ impl Rpc {
 }
 
 pub fn read(paths: &Paths, cancel: &AtomicBool, timeout: Duration) -> Value {
-    run(paths, cancel, timeout, None)
+    run(paths, cancel, timeout, None, false)
+}
+pub fn read_for_hub(
+    paths: &Paths,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> (Value, Option<String>) {
+    let mut usage = run(paths, cancel, timeout, None, true);
+    let account = usage
+        .as_object_mut()
+        .and_then(|usage| usage.remove("hubAccount"))
+        .and_then(|tag| tag.as_str().map(str::to_owned));
+    (usage, account)
 }
 pub fn scheduled(paths: &Paths, cancel: &AtomicBool, call: Call) -> Value {
     send_model_call(paths, cancel, ModelCall::Scheduled(call))
 }
-pub fn weekly_wake(paths: &Paths, cancel: &AtomicBool, reset: Reset) -> Value {
-    send_model_call(paths, cancel, ModelCall::WeeklyWake(reset))
+pub fn weekly_wake(
+    paths: &Paths,
+    cancel: &AtomicBool,
+    reset: Reset,
+    account: Option<String>,
+) -> Value {
+    send_model_call(paths, cancel, ModelCall::WeeklyWake(reset, account))
 }
 fn send_model_call(paths: &Paths, cancel: &AtomicBool, call: ModelCall) -> Value {
     let Ok(workspace) = tempfile::tempdir() else {
@@ -276,6 +333,7 @@ fn send_model_call(paths: &Paths, cancel: &AtomicBool, call: ModelCall) -> Value
         cancel,
         Duration::from_secs(90),
         Some((call, workspace)),
+        false,
     )
 }
 fn run(
@@ -283,6 +341,7 @@ fn run(
     cancel: &AtomicBool,
     timeout: Duration,
     model_call: Option<(ModelCall, tempfile::TempDir)>,
+    identify_usage: bool,
 ) -> Value {
     let Some(mut cmd) = crate::cli::command(paths, "codex") else {
         return empty("app-server", "missing");
@@ -290,6 +349,11 @@ fn run(
     if let Some(profile) = paths.configured("CODEX_HOME") {
         cmd.env("CODEX_HOME", profile);
     }
+    let identify = identify_usage
+        || model_call.as_ref().is_some_and(|(call, _)| match call {
+            ModelCall::Scheduled(call) => call.hub_account.is_some(),
+            ModelCall::WeeklyWake(_, account) => account.is_some(),
+        });
     if let Some((_, workspace)) = &model_call {
         cmd.current_dir(workspace.path())
             .env_remove("OPENAI_API_KEY")
@@ -301,8 +365,17 @@ fn run(
             input,
             output: BufReader::new(output),
         };
-        match rpc.initialize().and_then(|()| match model_call {
+        match rpc.initialize(identify).and_then(|()| match model_call {
             Some((call, workspace)) => rpc.model_call(&call, workspace.path()),
+            None if identify_usage => {
+                let before = rpc.account(7).ok().and_then(|data| hub_account(&data));
+                let mut usage = rpc.usage()?;
+                let after = rpc.account(8).ok().and_then(|data| hub_account(&data));
+                if before.is_some() && before == after {
+                    usage["hubAccount"] = json!(after);
+                }
+                Ok(usage)
+            }
             None => rpc.usage(),
         }) {
             Ok(value) => value,

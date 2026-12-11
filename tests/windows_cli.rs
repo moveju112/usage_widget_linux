@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
+    os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -125,4 +126,82 @@ fn windows_reads_claude_capture_and_codex_npm_shim() {
     let state: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(state["claude"]["windows"][0]["percent"], 42);
     assert_eq!(state["codex"]["windows"][0]["percent"], 23, "{state}");
+}
+
+#[test]
+fn windows_hub_pairing_and_exchange_share_the_common_protocol() {
+    let client = tempdir().unwrap();
+    let hub = tempfile::Builder::new()
+        .prefix("usage hub ")
+        .tempdir()
+        .unwrap();
+    let private = client.path().join("fixture");
+    fs::write(&private, b"local fixture").unwrap();
+    fs::write(
+        private.with_extension("pub"),
+        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{}", "A".repeat(43)),
+    )
+    .unwrap();
+    let pairing = tray(client.path(), "hub-connect")
+        .arg("tray@hub")
+        .arg(private)
+        .output()
+        .unwrap();
+    assert!(pairing.status.success(), "{pairing:?}");
+    let pair = serde_json::from_slice(&pairing.stdout).unwrap();
+    let auth = send_json(tray(hub.path(), "hub-key").arg("--runner"), &pair);
+    assert!(auth.status.success(), "{auth:?}");
+    let line = String::from_utf8(auth.stdout).unwrap();
+    assert!(line.starts_with("restrict,command="));
+    assert!(line.ends_with(" ai-usage-tray-hub\n") || line.ends_with(" ai-usage-tray-hub\r\n"));
+    let (forced, _) = line
+        .strip_prefix("restrict,command=\"")
+        .unwrap()
+        .split_once("\" ssh-ed25519 ")
+        .unwrap();
+    let forced = forced.replace("\\\"", "\"");
+    let dir = hub.path().join("data/ai-usage-tray/state/hub");
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let packet = json!({"version":1,"providers":{"codex":{"account":"a".repeat(64),"usage":{
+        "received":at,"windows":[{"minutes":300,"percent":42}],"models":[{"name":"Fixture","minutes":10080,"percent":7}]
+    }}}});
+    let reply = send_json(
+        Command::new("cmd.exe")
+            .current_dir(hub.path())
+            .args(["/d", "/c"])
+            .raw_arg(&forced),
+        &packet,
+    );
+    assert!(reply.status.success(), "{forced:?} {reply:?}");
+    let runner: Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(runner["runner"], true);
+    assert_eq!(
+        runner["providers"]["codex"]["usage"]["windows"][0]["percent"],
+        42
+    );
+    let peer = "b".repeat(64);
+    let response = send_json(
+        tray(hub.path(), "hub-exchange").arg(peer).arg(dir),
+        &json!({"version":1,"providers":{}}),
+    );
+    assert!(response.status.success(), "{response:?}");
+    let fetched: Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(fetched["runner"], false);
+    assert_eq!(runner["providers"], fetched["providers"]);
+    assert!(
+        tray(client.path(), "hub-disconnect")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !client
+            .path()
+            .join("data/ai-usage-tray/config/hub.json")
+            .exists()
+    );
 }

@@ -1,0 +1,491 @@
+use crate::{cli, common::*, relay, schedule};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+
+pub const INTERVAL: Duration = Duration::from_secs(30);
+const DEADLINE: Duration = Duration::from_secs(10);
+const MAX_PACKET: u64 = 32 * 1024;
+const PROVIDERS: [&str; 2] = ["claude", "codex"];
+
+fn invalid() -> io::Error {
+    io::Error::other("허브 설정 또는 사용량 패킷을 읽을 수 없어.")
+}
+
+fn hash(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s))
+}
+
+fn config_file() -> PathBuf {
+    schedule::config_dir().join("hub.json")
+}
+
+fn cache_file() -> PathBuf {
+    cache().join("hub.json")
+}
+
+fn write(path: &Path, value: &Value) -> io::Result<()> {
+    fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
+    atomic(path, &serde_json::to_vec(value)?, 0o600)
+}
+
+fn read_line(reader: impl Read) -> io::Result<Value> {
+    let mut bytes = Vec::new();
+    let n = BufReader::new(reader)
+        .take(MAX_PACKET + 1)
+        .read_until(b'\n', &mut bytes)?;
+    if n == 0 || n as u64 > MAX_PACKET {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+fn account(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| relay::valid_tag(s))
+}
+
+fn at(value: &Value, latest: f64) -> Option<f64> {
+    value.as_f64().filter(|t| *t > 0.0 && *t <= latest)
+}
+
+type Rows = BTreeMap<(u64, String), Value>;
+
+fn rows(sources: [&Value; 2], field: &str, latest: f64, limit: usize) -> Vec<Value> {
+    let mut chosen = Rows::new();
+    for source in sources {
+        for input in source[field].as_array().into_iter().flatten() {
+            let Some(mut row) = window(&input["minutes"], &input["percent"], &input["resets"])
+            else {
+                continue;
+            };
+            let Some(observed) = at(input.get("received").unwrap_or(&source["received"]), latest)
+            else {
+                continue;
+            };
+            let name = if field == "models" {
+                let Some(name) = input["name"].as_str().filter(|s| {
+                    !s.is_empty() && s.chars().count() <= 32 && !s.chars().any(char::is_control)
+                }) else {
+                    continue;
+                };
+                row["name"] = name.into();
+                if let Some(share) = input["share"].as_f64().filter(|s| *s > 0.0 && *s < 100.0) {
+                    row["share"] = share.into();
+                }
+                name.to_owned()
+            } else {
+                String::new()
+            };
+            let key = (row["minutes"].as_u64().unwrap(), name);
+            if chosen.get(&key).and_then(|r| r["received"].as_f64()) >= Some(observed) {
+                continue;
+            }
+            row["received"] = observed.into();
+            chosen.insert(key, row);
+        }
+    }
+    if chosen.len() > limit {
+        let mut ordered: Vec<_> = chosen.iter().collect();
+        ordered.sort_by(|(_, left), (_, right)| {
+            right["received"]
+                .as_f64()
+                .unwrap()
+                .total_cmp(&left["received"].as_f64().unwrap())
+        });
+        let discard: Vec<_> = ordered
+            .into_iter()
+            .skip(limit)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in discard {
+            chosen.remove(&key);
+        }
+    }
+    chosen.into_values().collect()
+}
+
+fn merge(before: &Value, incoming: &Value, latest: f64) -> Option<Value> {
+    let windows = rows([before, incoming], "windows", latest, 8);
+    let models = rows([before, incoming], "models", latest, 32);
+    let received = windows
+        .iter()
+        .chain(&models)
+        .filter_map(|row| row["received"].as_f64())
+        .max_by(f64::total_cmp)?;
+    let mut result = snapshot("SSH 허브", windows, Some(received), "ok");
+    if !models.is_empty() {
+        result["models"] = models.into();
+    }
+    Some(result)
+}
+
+#[derive(Clone)]
+enum Identity {
+    Unknown,
+    Missing,
+    Verified(String),
+}
+
+impl Identity {
+    fn local(snapshot: &Value, tag: Option<&str>) -> Self {
+        if let Some(tag) = tag {
+            Self::Verified(tag.to_owned())
+        } else if matches!(snapshot["status"].as_str(), Some("missing" | "login")) {
+            Self::Missing
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Samples {
+    identities: [Identity; 2],
+    providers: Value,
+}
+
+impl Samples {
+    pub fn new(state: &Value, claude: Option<&str>, codex: Option<&str>) -> Self {
+        let identities = [
+            Identity::local(&state["claude"], claude),
+            Identity::local(&state["codex"], codex),
+        ];
+        let mut providers = json!({});
+        for (name, identity) in PROVIDERS.into_iter().zip(&identities) {
+            if let Identity::Verified(id) = identity
+                && state[name]["status"] == "ok"
+                && let Some(usage) = merge(&Value::Null, &state[name], now() + 5.0)
+            {
+                providers[name] = json!({"account":id,"usage":usage});
+            }
+        }
+        Self {
+            identities,
+            providers,
+        }
+    }
+
+    fn request(&self) -> Value {
+        json!({"version":1,"providers":self.providers})
+    }
+}
+
+fn payload(current: &Value, request: &Value, at: f64) -> io::Result<Value> {
+    if request["version"] != 1 || !request["providers"].is_object() {
+        return Err(invalid());
+    }
+    let mut next = current.clone();
+    for name in PROVIDERS {
+        let member = &request["providers"][name];
+        let Some(tag) = account(&member["account"]) else {
+            continue;
+        };
+        let existing = &current[name];
+        if account(&existing["account"]).is_some_and(|bound| bound != tag) {
+            continue;
+        }
+        if let Some(usage) = merge(&existing["usage"], &member["usage"], at + 5.0) {
+            next[name] = json!({"account":tag,"usage":usage});
+        }
+    }
+    Ok(next)
+}
+
+fn state_folder() -> PathBuf {
+    schedule::state_dir().join("hub")
+}
+
+fn command_path(path: &Path) -> io::Result<String> {
+    let s = path
+        .to_str()
+        .filter(|s| path.is_absolute() && !s.chars().any(char::is_control))
+        .ok_or_else(invalid)?;
+    #[cfg(unix)]
+    {
+        let _ = s;
+        Ok(crate::install::shell_quote(path))
+    }
+    #[cfg(windows)]
+    {
+        if s.chars().any(|c| r#""%!&|<>^"#.contains(c)) {
+            return Err(invalid());
+        }
+        Ok(format!("\"{s}\""))
+    }
+}
+
+fn forced_command(dir: &Path, id: &str) -> io::Result<String> {
+    #[cfg(unix)]
+    let exe = std::env::current_exe()?;
+    #[cfg(windows)]
+    let exe = crate::windows::updates::launcher()?;
+    let command = format!(
+        "{} hub-exchange {id} {}",
+        command_path(&exe)?,
+        command_path(dir)?
+    );
+    #[cfg(unix)]
+    return Ok(format!("/usr/bin/timeout -k 2s 15s {command}")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\""));
+    #[cfg(windows)]
+    // Start with a cmd.exe built-in so the quoted executable and state paths stay separate.
+    Ok(format!("call {command}").replace('"', "\\\""))
+}
+
+pub fn key(runner: bool) -> io::Result<()> {
+    let pair = read_line(io::stdin().lock())?;
+    if pair["version"] != 1 {
+        return Err(invalid());
+    }
+    let key = relay::public_key(pair["publicKey"].as_str().ok_or_else(invalid)?)?;
+    let device = hash(&key);
+    let dir = state_folder();
+    let command = forced_command(&dir, &device)?;
+    if runner {
+        fs::create_dir_all(&dir)?;
+        let _lock = relay::locked(&dir.join("lock"))?;
+        let file = dir.join("runner.json");
+        let current = schedule::read_optional(&file)?;
+        if current.is_null() {
+            write(&file, &json!({"device":device}))?;
+        } else if current["device"] != device {
+            return Err(io::Error::other(
+                "이미 다른 허브 예약 실행 기기가 지정돼 있어.",
+            ));
+        }
+    }
+    println!("restrict,command=\"{command}\" {key} ai-usage-tray-hub");
+    Ok(())
+}
+
+pub fn receive(device: &str, dir: &Path) -> io::Result<Value> {
+    if !relay::valid_tag(device) || !dir.is_absolute() {
+        return Err(invalid());
+    }
+    let request = read_line(io::stdin().lock())?;
+    fs::create_dir_all(dir)?;
+    let _lock = relay::locked(&dir.join("lock"))?;
+    let file = dir.join("usage.json");
+    let old = schedule::read_optional(&file)?;
+    let current = if old.is_null() { json!({}) } else { old };
+    let next = payload(&current, &request, now())?;
+    let runner = schedule::read_optional(&dir.join("runner.json"))?;
+    if next != current {
+        write(&file, &next)?;
+    }
+    Ok(json!({"version":1,"device":device,"providers":next,"runner":runner["device"] == device}))
+}
+
+pub fn connect(args: &[OsString]) -> io::Result<()> {
+    let (host, key, public) =
+        relay::ssh_settings(args, "사용법: hub-connect SSH_HOST ED25519_PRIVATE_KEY")?;
+    if key.to_str().is_none() {
+        return Err(invalid());
+    }
+    write(
+        &config_file(),
+        &json!({"version":1,"host":host,"key":key,"device":hash(&public)}),
+    )?;
+    crate::publish(&json!({"version":1,"publicKey":public}))
+}
+
+pub fn disconnect() -> io::Result<()> {
+    remove_file(&config_file())?;
+    remove_file(&cache_file())
+}
+
+#[derive(Clone)]
+pub struct Endpoint {
+    host: String,
+    key: PathBuf,
+    device: String,
+}
+
+impl Endpoint {
+    pub fn exchange(&self, samples: &Samples, cancel: &AtomicBool) -> Option<Value> {
+        #[cfg(unix)]
+        let mut cmd = Command::new("ssh");
+        #[cfg(windows)]
+        let mut cmd = Command::new(
+            crate::windows::system_directory()
+                .ok()?
+                .join("OpenSSH/ssh.exe"),
+        );
+        relay::ssh_args(&mut cmd, &self.host, &self.key, "ai-usage-tray-hub");
+        let request = samples.request();
+        let reply = cli::run(
+            cmd,
+            cancel,
+            DEADLINE,
+            "SSH 허브",
+            move |mut input, output| {
+                if serde_json::to_writer(&mut input, &request).is_err()
+                    || input.write_all(b"\n").is_err()
+                {
+                    return Value::Null;
+                }
+                drop(input);
+                read_line(output).unwrap_or_default()
+            },
+        );
+        normalize_reply(&reply, &self.device)
+    }
+}
+
+fn normalize_reply(reply: &Value, expected_device: &str) -> Option<Value> {
+    if reply["device"] != expected_device {
+        return None;
+    }
+    let runner = reply["runner"].as_bool()?;
+    let providers = payload(&json!({}), reply, 253402300800.0).ok()?;
+    Some(json!({"version":1,"device":expected_device,"providers":providers,"runner":runner}))
+}
+
+pub struct Client {
+    pub endpoint: Option<Endpoint>,
+    cache_scope: String,
+    reply: Value,
+    synced: Option<f64>,
+    online: bool,
+}
+
+impl Client {
+    pub fn load() -> Option<Self> {
+        let cfg = match schedule::read_optional(&config_file()) {
+            Ok(cfg) if cfg.is_null() => return None,
+            Ok(cfg) => cfg,
+            Err(_) => Value::Null,
+        };
+        let endpoint = (|| {
+            if cfg["version"] != 1 {
+                return None;
+            }
+            let device = account(&cfg["device"])?.to_owned();
+            let host = cfg["host"]
+                .as_str()
+                .filter(|s| relay::valid_host(s))?
+                .to_owned();
+            let key = PathBuf::from(cfg["key"].as_str()?);
+            key.is_absolute().then_some(Endpoint { host, key, device })
+        })();
+        let cache_scope = hash(&cfg.to_string());
+        let cached = json_file(&cache_file())
+            .filter(|value| endpoint.is_some() && value["scope"] == cache_scope)
+            .unwrap_or_default();
+        let reply = endpoint
+            .as_ref()
+            .and_then(|endpoint| normalize_reply(&cached["reply"], &endpoint.device))
+            .unwrap_or_default();
+        Some(Self {
+            endpoint,
+            cache_scope,
+            reply,
+            synced: timestamp(&cached["synced"]),
+            online: false,
+        })
+    }
+
+    pub fn update(&mut self, reply: Option<Value>) {
+        self.online = reply.is_some();
+        if let Some(reply) = reply {
+            self.reply = reply;
+            self.synced = Some(now());
+            let _ = write(
+                &cache_file(),
+                &json!({"scope":self.cache_scope,"reply":self.reply,"synced":self.synced}),
+            );
+        }
+    }
+
+    pub fn runner_account(&self, samples: &Samples, i: usize) -> Option<String> {
+        let provider = &self.reply["providers"][PROVIDERS[i]];
+        if self.online
+            && self.reply["runner"] == true
+            && let Identity::Verified(id) = &samples.identities[i]
+            && account(&provider["account"]) == Some(id.as_str())
+        {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    }
+
+    pub fn present(&self, state: &Value, samples: &Samples) -> Value {
+        let mut state = state.clone();
+        let mut mismatch = false;
+        for (name, identity) in PROVIDERS.into_iter().zip(&samples.identities) {
+            let provider = &self.reply["providers"][name];
+            let Some(bound) = account(&provider["account"]) else {
+                continue;
+            };
+            match identity {
+                Identity::Verified(id) if id != bound => mismatch = true,
+                // A healthy but unidentified local account stays local. A fresh tray can
+                // render its cache while a local probe is still in flight.
+                Identity::Unknown if state[name]["status"] == "ok" => mismatch = true,
+                _ => state[name] = provider["usage"].clone(),
+            }
+        }
+        let time = self
+            .synced
+            .and_then(|at| DateTime::<Utc>::from_timestamp_secs(at as i64));
+        state["hub"] = json!({"online":self.online,"synced":self.synced,
+            "runner":self.online && self.reply["runner"] == true,"accountMismatch":mismatch});
+        let mut notice = match (self.endpoint.is_some(), self.online) {
+            (false, _) => "허브 설정 오류".into(),
+            (true, true) => "허브 연결됨".to_owned(),
+            (true, false) => "허브 연결 안 됨".to_owned(),
+        };
+        if let Some(time) = time {
+            notice.push_str(&format!(
+                " · 마지막 동기화 {}",
+                time.format("%m/%d %H:%M UTC")
+            ));
+        }
+        if mismatch {
+            notice.push_str(" · 계정이 일치하지 않는 항목은 로컬 표시");
+        }
+        if self.online && self.reply["runner"] == true {
+            notice.push_str(" · 예약 실행 기기");
+        }
+        state["notice"] = notice.into();
+        state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_observations_replace_only_the_matching_period_or_model() {
+        let row = |minutes, percent, received| json!({"minutes":minutes,"percent":percent,"received":received,"note":"local fixture"});
+        let old = json!({"windows":[row(300,10,900),row(10080,35,950)],"models":[
+            {"name":"Fable","minutes":10080,"percent":42,"received":940,"share":50}
+        ]});
+        let next = json!({"windows":[row(300,0,960),row(10080,4,920),row(60,99,1100)],"models":[
+            {"name":"Fable","minutes":10080,"percent":99,"received":930},
+            {"name":"Other","minutes":10080,"percent":12,"received":910}
+        ]});
+        let merged = merge(&old, &next, 1000.0).unwrap();
+        assert_eq!(merged["windows"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["windows"][0]["percent"], 0);
+        assert_eq!(merged["windows"][1]["percent"], 35);
+        assert_eq!(merged["models"][0]["percent"], 42);
+        assert_eq!(merged["models"][0]["share"], 50.0);
+        assert_eq!(merged["models"][1]["percent"], 12);
+        assert!(merged["windows"][0].get("note").is_none());
+        assert_eq!(merge(&merged, &next, 1000.0).unwrap(), merged);
+    }
+}

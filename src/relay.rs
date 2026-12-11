@@ -45,7 +45,7 @@ fn runtime_dir() -> io::Result<PathBuf> {
         .to_owned())
 }
 
-fn public_key(text: &str) -> io::Result<String> {
+pub(crate) fn public_key(text: &str) -> io::Result<String> {
     let mut fields = text.split_whitespace();
     if fields.next() != Some("ssh-ed25519") {
         return Err(io::Error::other("VM별 전용 Ed25519 공개키가 필요해."));
@@ -62,23 +62,16 @@ fn public_key(text: &str) -> io::Result<String> {
     Ok(format!("ssh-ed25519 {key}"))
 }
 
-fn sender_settings(
-    paths: &Paths,
+pub(crate) fn ssh_settings(
     args: &[std::ffi::OsString],
-) -> io::Result<(Value, Value, Value)> {
+    usage: &'static str,
+) -> io::Result<(String, PathBuf, String)> {
     let [host, key] = args else {
-        return Err(io::Error::other(
-            "사용법: sender-install SSH_HOST ED25519_PRIVATE_KEY",
-        ));
+        return Err(io::Error::other(usage));
     };
     let host = host
         .to_str()
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with('-')
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-._@:[]".contains(&c))
-        })
+        .filter(|s| valid_host(s))
         .ok_or_else(|| io::Error::other("SSH 호스트 또는 user@host를 입력해줘."))?;
     #[cfg(target_os = "linux")]
     let key = fs::canonicalize(key)?;
@@ -90,6 +83,23 @@ fn sender_settings(
     let mut pubfile = key.as_os_str().to_owned();
     pubfile.push(".pub");
     let public = public_key(&fs::read_to_string(pubfile)?)?;
+    Ok((host.to_owned(), key, public))
+}
+
+pub(crate) fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._@:[]".contains(&c))
+}
+
+fn sender_settings(
+    paths: &Paths,
+    args: &[std::ffi::OsString],
+) -> io::Result<(Value, Value, Value)> {
+    let (host, key, public) =
+        ssh_settings(args, "사용법: sender-install SSH_HOST ED25519_PRIVATE_KEY")?;
     let account = json_file(&paths.profile())
         .and_then(|v| account_tag(&v))
         .ok_or_else(|| io::Error::other("이 VM의 Claude Code 구독 계정에 먼저 로그인해줘."))?;
@@ -124,15 +134,36 @@ pub fn account_tag(profile: &Value) -> Option<String> {
         )
     })
 }
-fn valid_tag(s: &str) -> bool {
+pub(crate) fn valid_tag(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
-fn locked(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn locked(path: &Path) -> io::Result<fs::File> {
     let file = open_lock_file(path)?;
     file.lock()?;
     Ok(file)
+}
+pub(crate) fn ssh_args<'a>(
+    command: &'a mut Command,
+    host: &str,
+    key: &Path,
+    remote: &str,
+) -> &'a mut Command {
+    command
+        .args([
+            "-T",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oIdentitiesOnly=yes",
+            "-oClearAllForwardings=yes",
+            "-oControlPath=none",
+            "-oForwardAgent=no",
+            "-oConnectTimeout=5",
+            "-i",
+        ])
+        .arg(key)
+        .args(["--", host, remote])
 }
 fn invalid() -> io::Error {
     io::Error::other("사용량 패킷 또는 계정 식별자가 올바르지 않아.")
@@ -224,23 +255,10 @@ pub fn flush() -> io::Result<()> {
     };
     #[cfg(windows)]
     let mut ssh = Command::new(crate::windows::system_directory()?.join("OpenSSH/ssh.exe"));
-    ssh.args([
-        "-T",
-        "-oBatchMode=yes",
-        "-oStrictHostKeyChecking=yes",
-        "-oIdentitiesOnly=yes",
-        "-oClearAllForwardings=yes",
-        "-oControlPath=none",
-        "-oConnectTimeout=5",
-        "-i",
-        key,
-        "--",
-        host,
-        "ai-usage-tray receive",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    ssh_args(&mut ssh, host, Path::new(key), "ai-usage-tray receive")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     let acknowledged = exchange(ssh.spawn()?, &packet);
     #[cfg(windows)]

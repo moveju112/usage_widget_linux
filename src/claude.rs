@@ -247,6 +247,10 @@ pub struct Reader {
     hook: Option<Value>,
 }
 impl Reader {
+    pub fn hub_account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
     pub fn read(&mut self, paths: &Paths) -> Value {
         let at = now();
         let profile = paths.profile();
@@ -491,6 +495,14 @@ pub fn scheduled(paths: &Paths, cancel: &AtomicBool, call: Call) -> Value {
     ]);
     if let Some(status) = call.skipped() {
         return empty("scheduled", status);
+    }
+    if let Some(expected) = &call.hub_account
+        && json_file(&paths.profile())
+            .and_then(|profile| crate::relay::account_tag(&profile))
+            .as_ref()
+            != Some(expected)
+    {
+        return empty("scheduled", "changed");
     }
     let sent_at = now().ceil() as i64;
     cli::run(

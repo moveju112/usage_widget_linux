@@ -75,13 +75,16 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
     record(&dir.join(RECORD), &json!({"enabled": enabled}))
 }
 
-pub fn observe(snapshot: &Value) -> io::Result<Option<Reset>> {
-    let Some(observed) = snapshot["received"].as_f64() else {
-        return Ok(None);
-    };
+pub fn observe(snapshot: &Value, account: Option<&str>) -> io::Result<Option<Reset>> {
     let Some(window) = snapshot["windows"]
         .as_array()
         .and_then(|rows| weekly_window(rows))
+    else {
+        return Ok(None);
+    };
+    let Some(observed) = window["received"]
+        .as_f64()
+        .or_else(|| snapshot["received"].as_f64())
     else {
         return Ok(None);
     };
@@ -106,6 +109,11 @@ pub fn observe(snapshot: &Value) -> io::Result<Option<Reset>> {
         Err(fs::TryLockError::Error(err)) => return Err(err),
     }
     let previous = read_optional(&path)?;
+    let previous = if previous["account"].as_str() == account {
+        previous
+    } else {
+        Value::Null
+    };
     if previous["observed"]
         .as_f64()
         .is_some_and(|at| at >= observed)
@@ -115,6 +123,9 @@ pub fn observe(snapshot: &Value) -> io::Result<Option<Reset>> {
     }
     let mut next = json!({"observed":observed,"percent":percent,"resets":resets,
         "handled":previous["handled"]});
+    if let Some(account) = account {
+        next["account"] = account.into();
+    }
     let mut pending = None;
     if percent == 0.0
         && previous["percent"]

@@ -36,6 +36,46 @@ chmod u+x "$file"
 
 Codex 7일 사용률이 양수에서 0%로 초기화되면 모델을 한 번 호출합니다. 매일 예약을 꺼도 동작하고, 트레이 설정에서 `Codex 주간 초기화 시 자동 깨우기`를 끌 수 있습니다.
 
+## Windows·Linux·VM 사용량 허브
+
+상시 켜져 있는 Windows 또는 Linux의 OpenSSH 서버를 허브로 쓸 수 있습니다. 트레이가 없는 VM도 참여할 수 있습니다. 허브는 Claude·Codex의 기간별 사용량과 모델별 한도를 보관합니다. 같은 계정의 값은 기간별로 최신 관측값을 사용합니다. 연결이 끊기면 트레이에서 마지막 동기화 값과 시간을 볼 수 있습니다.
+
+1. 각 기기에서 OpenSSH 클라이언트와 기기 전용 Ed25519 키를 준비하세요. 처음 연결할 때는 서버의 호스트 키를 확인해 `known_hosts`에 등록하세요. SSH 포트가 다르면 아래 주소 대신 SSH 설정의 호스트 별칭을 쓰세요.
+
+   Linux
+
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/usage-hub
+   ./ai-usage-tray hub-connect tray@hub ~/.ssh/usage-hub > hub-pair.json
+   ```
+
+   Windows PowerShell
+
+   ```powershell
+   ssh-keygen -t ed25519 -f "$HOME\.ssh\usage-hub"
+   .\ai-usage-tray.exe hub-connect tray@hub "$HOME\.ssh\usage-hub" | Set-Content -Encoding ascii hub-pair.json
+   ```
+
+   암호를 설정한 키는 트레이 세션에서 SSH 에이전트에 먼저 등록하세요.
+
+2. `hub-pair.json`만 허브로 옮기세요. 서버에서 계속 사용할 경로에 실행 파일을 두고, 아래 명령이 출력하는 한 줄을 허브 SSH 계정의 `authorized_keys`에 추가하세요. Windows OpenSSH 허브는 기본 셸이 `cmd.exe`여야 합니다.
+
+   ```bash
+   ./ai-usage-tray hub-key < hub-pair.json
+   ```
+
+   ```cmd
+   ai-usage-tray.exe hub-key < hub-pair.json
+   ```
+
+   예약 호출과 Codex 주간 초기화 깨우기를 맡길 **한 기기만** `hub-key --runner`로 등록하세요. 예약 시간과 자동 깨우기 설정은 그 기기의 로컬 설정을 따릅니다. 실행 기기나 허브가 꺼져 있으면 자동 호출을 쉽니다.
+
+3. 각 기기에서 `hub-sync`를 실행해 출력의 `hub.online`이 `true`인지 확인하고 트레이를 다시 시작하세요. 트레이가 없는 VM에서는 `hub-watch`를 실행해 계속 동기화합니다. 이후 트레이와 헤드리스 수집기는 30초 간격으로 허브에 연결합니다.
+
+하나의 허브 SSH 계정은 Claude와 Codex 각각 한 계정을 공유합니다. 처음 동기화한 계정이 기준이 되므로 그 계정이 로그인된 기기를 먼저 연결하세요. Codex는 ChatGPT 사용자와 워크스페이스를 앱 서버에서 확인할 수 있는 CLI가 필요합니다. 다른 계정이 확인되면 그 사용량은 해당 기기에만 표시됩니다. 가입한 기기는 공유 그룹의 사용량을 볼 수 있으므로 신뢰하는 기기만 추가하세요. 기기 간 시계는 자동 동기화하고, 허브에는 사용량·시각·해시한 계정 식별자만 전송됩니다.
+
+연결을 해제하려면 기기에서 `hub-disconnect`를 실행한 뒤 트레이를 다시 시작하고, 허브의 `authorized_keys`에서 그 기기의 키를 제거하세요. 해제한 기기는 기존 로컬 예약 설정을 다시 사용합니다.
+
 ## VM·서버 연결 (Sender)
 
 다른 VM이나 서버에서 쓴 Claude 사용량을 메인 PC 패널에 보여줍니다. VM에는 GNOME이 필요 없습니다. VM은 Ubuntu 22.04 이상(glibc 2.35 이상)에서 실행됩니다.

@@ -529,7 +529,9 @@ while IFS= read -r message; do
         *'"method":"account/read"'*)
             account=chatgpt
             if test "$SCENARIO" = api; then account=apiKey; fi
-            echo "{\"id\":2,\"result\":{\"account\":{\"type\":\"$account\"}}}" ;;
+            id=2
+            case "$message" in *'"id":7,'*) id=7 ;; *'"id":8,'*) id=8 ;; esac
+            echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"$account\"},\"userId\":\"test-user-id\",\"workspaceRouting\":{\"chatgptAccountId\":\"shared-workspace\"}}}" ;;
         *'"method":"account/rateLimits/read"'*)
             id=2
             case "$message" in *'"id":5'*) id=5 ;; esac
@@ -1531,4 +1533,147 @@ fn running_tray_reads_path_changes_and_atomic_replacements() {
     wait(None);
     drop(worker.stdin.take());
     assert!(worker.wait().unwrap().success());
+}
+
+#[test]
+fn hub_shares_live_usage_and_keeps_the_last_reply_when_offline() {
+    let hub = User::new();
+    let (windows, runner_tz) = scheduled_user("00:00", "23:59");
+    let (linux, peer_tz) = scheduled_user("00:00", "23:59");
+    let public = |fill: char| {
+        format!(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{}",
+            fill.to_string().repeat(43)
+        )
+    };
+    let link = |device: &User, fill, runner| {
+        let private = device.path("device");
+        fs::write(&private, b"local fixture").unwrap();
+        fs::write(private.with_extension("pub"), public(fill)).unwrap();
+        let pair = device
+            .command(BIN)
+            .args(["hub-connect", "tray@hub"])
+            .arg(&private)
+            .output()
+            .unwrap();
+        assert!(pair.status.success(), "{pair:?}");
+        let mut key = hub.command(BIN);
+        key.arg("hub-key");
+        if runner {
+            key.arg("--runner");
+        }
+        let authorization = input(&mut key, &pair.stdout);
+        assert!(authorization.status.success(), "{authorization:?}");
+        let line = String::from_utf8(authorization.stdout).unwrap();
+        assert!(line.starts_with("restrict,command="));
+        let device_id = line
+            .split("hub-exchange ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let state = hub.path("home/.local/state/ai-usage-tray/hub");
+        device.fake(
+            "ssh",
+            &format!(
+                "test \"$1\" = -T || exit 2\nexec '{}' hub-exchange '{device_id}' '{}'",
+                BIN,
+                state.display()
+            ),
+        );
+        pair.stdout
+    };
+    link(&windows, 'A', true);
+    let other = link(&linux, 'B', false);
+    let competing = input(hub.command(BIN).args(["hub-key", "--runner"]), &other);
+    assert!(!competing.status.success());
+    let codex = |u: &User, workspace: &str, percent: u32| {
+        u.fake("codex", &format!(r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+        *'"id":7,'*|*'"id":8,'*)
+            case "$line" in *'"id":7,'*) id=7 ;; *) id=8 ;; esac
+            echo '{{"id":'"$id"',"result":{{"userId":"test-user-id","account":{{"type":"chatgpt","email":"fixture@example.invalid"}},"workspaceRouting":{{"chatgptAccountId":"{workspace}"}}}}}}'
+            ;;
+        *'"method":"account/rateLimits/read"'*) echo '{{"id":2,"result":{{"rateLimits":{{"primary":{{"windowDurationMins":300,"usedPercent":{percent}}}}}}}}}'
+            ;;
+        *'"method":"turn/start"'*) touch "$HOME/unexpected-call"; exit 9 ;;
+    esac
+done"#));
+    };
+    for u in [&windows, &linux] {
+        fs::write(
+            u.path("home/.claude.json"),
+            json!({"oauthAccount":{"accountUuid":"shared-account"}}).to_string(),
+        )
+        .unwrap();
+    }
+    windows.capture(
+        br#"{"rate_limits":{"five_hour":{"used_percentage":42}},"transcript_path":"excluded"}"#,
+    );
+    linux.capture(br#"{"rate_limits":{"seven_day":{"used_percentage":17}}}"#);
+    codex(&windows, "shared-workspace", 33);
+    fs::remove_file(linux.path("bin/codex")).unwrap();
+    let sync = |u: &User| -> Value { serde_json::from_slice(&u.run("hub-sync").stdout).unwrap() };
+    let first = sync(&windows);
+    assert_eq!(first["hub"]["runner"], true, "{first}");
+    assert_eq!(first["codex"]["windows"][0]["percent"], 33);
+    let peer = sync(&linux);
+    assert_eq!(peer["hub"]["online"], true, "{peer}");
+    assert_eq!(peer["hub"]["runner"], false);
+    assert_eq!(peer["codex"], first["codex"]);
+    assert_eq!(peer["claude"]["windows"][0]["percent"], 42);
+    assert_eq!(peer["claude"]["windows"][1]["percent"], 17);
+
+    windows.fake("codex", SCHEDULE_SERVER);
+    linux.fake("codex", SCHEDULE_SERVER);
+    let (mut runner, runner_updates) = scheduled_worker(&windows, &runner_tz, "");
+    let (mut nonrunner, nonrunner_updates) = scheduled_worker(&linux, &peer_tz, "");
+    wait_schedule(&nonrunner_updates, "hub", |state| state["online"] == true);
+    wait_schedule(&runner_updates, "schedule", |state| {
+        state["last"]["status"] == "ok"
+    });
+    for child in [&mut runner, &mut nonrunner] {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+    assert_eq!(
+        fs::read_to_string(windows.path("home/attempts")).unwrap(),
+        "sent\n"
+    );
+    assert!(!linux.path("home/attempts").exists());
+
+    windows.fake("ssh", "exit 1");
+    codex(&windows, "shared-workspace", 33);
+    let offline = sync(&windows);
+    assert_eq!(offline["hub"]["online"], false);
+    assert_eq!(offline["hub"]["runner"], false);
+    assert!(offline["hub"]["synced"].as_f64() >= first["hub"]["synced"].as_f64());
+    assert_eq!(offline["codex"]["windows"][0]["percent"], 33);
+    assert_eq!(offline["codex"]["source"], "SSH 허브");
+
+    codex(&linux, "other-workspace", 91);
+    let other = sync(&linux);
+    assert_eq!(other["hub"]["accountMismatch"], true);
+    assert_eq!(other["codex"]["windows"][0]["percent"], 91);
+    assert_ne!(other["codex"]["source"], "SSH 허브");
+    let disk =
+        fs::read_to_string(hub.path("home/.local/state/ai-usage-tray/hub/usage.json")).unwrap();
+    let packet: Value = serde_json::from_str(&disk).unwrap();
+    assert_eq!(packet["codex"]["usage"]["windows"][0]["percent"], 33);
+    for private in [
+        "fixture@example.invalid",
+        "test-user-id",
+        "shared-workspace",
+        "other-workspace",
+        "shared-account",
+        "transcript_path",
+        "excluded",
+    ] {
+        assert!(!disk.contains(private));
+    }
+    assert!(!windows.path("home/unexpected-call").exists());
+    assert!(!linux.path("home/unexpected-call").exists());
 }

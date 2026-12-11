@@ -1,7 +1,7 @@
 use super::{Canvas, Colors, Resource, Surface, Text, brush, pen};
 use crate::windows::{
     self,
-    view::{DetailService, Display, SERVICES},
+    view::{DetailRow, DetailService, Display, SERVICES},
 };
 use serde_json::Value;
 use std::{
@@ -14,7 +14,7 @@ use windows_sys::{
         Graphics::{Gdi::*, GdiPlus::*},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_HOTLIGHT, ODS_SELECTED},
+            Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED},
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
                 GetFocus, SetActiveWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR,
@@ -85,6 +85,18 @@ impl Content {
         width < 420.0
     }
 
+    fn meter_rows<'a>(
+        &self,
+        service: &'a DetailService,
+    ) -> impl Iterator<Item = (&'a DetailRow, f32)> {
+        let show_placeholders = self.style == Style::List;
+        service
+            .rows
+            .iter()
+            .filter(move |row| show_placeholders || row.value.is_some() || !row.note.is_empty())
+            .map(|row| (row, if row.model { 24.0 } else { 28.0 }))
+    }
+
     fn body_height(&self, width: f32) -> f32 {
         let mut height: f32 = match self.style {
             Style::Cards | Style::Columns => {
@@ -102,10 +114,9 @@ impl Content {
                 self.services
                     .iter()
                     .map(|service| {
-                        26.0 + service
-                            .rows
-                            .iter()
-                            .map(|row| if row.model { 24.0 } else { 28.0 })
+                        26.0 + self
+                            .meter_rows(service)
+                            .map(|(_, height)| height)
                             .sum::<f32>()
                     })
                     .sum::<f32>()
@@ -607,23 +618,39 @@ fn font(size: f32, weight: i32) -> Option<Text> {
 
 fn draw_button(item: &DRAWITEMSTRUCT, scale: f32) {
     let colors = Palette::current();
-    let Some(graphics) = graphics(item.hDC, scale) else {
+    let area = item.rcItem;
+    let (pixel_width, pixel_height) = (area.right - area.left, area.bottom - area.top);
+    if pixel_width <= 0 || pixel_height <= 0 {
+        return;
+    }
+    let Some(surface) = Surface::new(pixel_width, pixel_height) else {
         return;
     };
-    let area = item.rcItem;
-    let width = (area.right - area.left) as f32 / scale;
-    let height = (area.bottom - area.top) as f32 / scale;
-    if let Some(fill) = brush(colors.popup) {
-        unsafe { GdipFillRectangle(graphics.ptr, fill.ptr, 0.0, 0.0, width, height) };
-    }
+    let Some(graphics) = graphics(surface.dc, scale) else {
+        return;
+    };
+    let width = pixel_width as f32 / scale;
+    let height = pixel_height as f32 / scale;
+    unsafe { GdipGraphicsClear(graphics.ptr, colors.popup) };
     if item.itemState & (ODS_HOTLIGHT | ODS_SELECTED) != 0 {
         if let Some(fill) = brush(colors.button) {
-            unsafe {
-                GdipFillRectangle(graphics.ptr, fill.ptr, 1.0, 1.0, width - 2.0, height - 2.0)
-            };
+            unsafe { GdipFillEllipse(graphics.ptr, fill.ptr, 1.0, 1.0, width - 2.0, height - 2.0) };
         }
     }
-    if let Some(outline) = pen(colors.text, 1.35) {
+    if let Some(outline) = pen(colors.text, 1.5) {
+        unsafe { GdipSetPenLineCap197819(outline.ptr, LineCapRound, LineCapRound, DashCapRound) };
+        if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+            unsafe {
+                GdipDrawEllipse(
+                    graphics.ptr,
+                    outline.ptr,
+                    2.0,
+                    2.0,
+                    width - 4.0,
+                    height - 4.0,
+                )
+            };
+        }
         let (x, y) = (width / 2.0, height / 2.0);
         let lines = |points: &[(f32, f32)]| {
             let points: Vec<_> = points
@@ -680,13 +707,19 @@ fn draw_button(item: &DRAWITEMSTRUCT, scale: f32) {
         }
     }
     drop(graphics);
-    if item.itemState & ODS_FOCUS != 0 {
-        let mut focus = area;
-        unsafe {
-            InflateRect(&mut focus, -2, -2);
-            DrawFocusRect(item.hDC, &focus);
-        }
-    }
+    unsafe {
+        BitBlt(
+            item.hDC,
+            area.left,
+            area.top,
+            pixel_width,
+            pixel_height,
+            surface.dc,
+            0,
+            0,
+            SRCCOPY,
+        )
+    };
 }
 
 struct Painter<'a> {
@@ -776,8 +809,7 @@ impl Painter<'_> {
                 true,
             );
             y += 26.0;
-            for row in &service.rows {
-                let height = if row.model { 24.0 } else { 28.0 };
+            for (row, height) in content.meter_rows(service) {
                 let center = y + height / 2.0;
                 let font = if row.model {
                     &self.small
@@ -844,7 +876,11 @@ impl Painter<'_> {
                 self.text(
                     &self.small,
                     &row.note,
-                    note,
+                    if row.value.is_some() {
+                        note
+                    } else {
+                        amount + 8.0
+                    },
                     right,
                     center,
                     self.colors.muted,
@@ -978,9 +1014,9 @@ fn paint(open: &Open, dc: HDC) {
     };
     let (Some(regular), Some(bold), Some(small), Some(title), Some(number)) = (
         font(13.0, FontStyleRegular),
-        font(15.0, FontStyleBold),
-        font(11.5, FontStyleRegular),
-        font(17.0, FontStyleBold),
+        font(16.0, FontStyleBold),
+        font(12.0, FontStyleRegular),
+        Text::new(w!("Malgun Gothic"), 18.0, FontStyleBold),
         font(17.0, FontStyleBold),
     ) else {
         return;
@@ -1073,4 +1109,65 @@ fn paint(open: &Open, dc: HDC) {
     }
     drop(graphics);
     unsafe { BitBlt(dc, 0, 0, p.width, p.height, surface.dc, 0, 0, SRCCOPY) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn meters_compact_the_waiting_service_but_keep_zero_and_expired_limits() {
+        let state = json!({
+            "claude": {"status": "waiting"},
+            "codex": {"status": "ok", "windows": [
+                {"minutes": 300, "percent": 0, "resets": 2000},
+                {"minutes": 10080, "percent": 90, "resets": 500},
+            ]},
+        });
+        let display = Display::load(&Value::Null);
+        let content = Content::new(&state, display, 1000.0);
+        let [claude, codex] = content.services.each_ref();
+        assert_eq!(content.meter_rows(claude).count(), 0);
+        let rows: Vec<_> = content.meter_rows(codex).map(|(row, _)| row).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].amount, "0%");
+        assert_eq!(rows[1].note, "초기화 후 새 값 대기");
+        assert_eq!(content.body_height(478.0), 125.0);
+    }
+
+    #[test]
+    fn buttons_paint_the_whole_background_at_supported_scales() {
+        let _panel = super::super::Panel::new().unwrap();
+        let background = Palette::current().popup.to_le_bytes();
+        for (scale, size) in [(1.0, 30), (1.25, 38), (1.5, 45)] {
+            let width = size + 8;
+            let surface = Surface::new(width, width).unwrap();
+            let area = RECT {
+                left: 3,
+                top: 4,
+                right: 3 + size,
+                bottom: 4 + size,
+            };
+            let item = DRAWITEMSTRUCT {
+                CtlID: REFRESH as u32,
+                hDC: surface.dc,
+                rcItem: area,
+                ..Default::default()
+            };
+            draw_button(&item, scale);
+            unsafe { GdiFlush() };
+            let pixel = |x, y| unsafe {
+                std::slice::from_raw_parts(surface.pixels.add(((y * width + x) * 4) as usize), 3)
+            };
+            for x in area.left..area.right {
+                assert_eq!(pixel(x, area.top), &background[..3]);
+                assert_eq!(pixel(x, area.bottom - 1), &background[..3]);
+            }
+            for y in area.top..area.bottom {
+                assert_eq!(pixel(area.left, y), &background[..3]);
+                assert_eq!(pixel(area.right - 1, y), &background[..3]);
+            }
+        }
+    }
 }

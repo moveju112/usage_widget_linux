@@ -4,6 +4,7 @@ mod claude;
 mod cli;
 mod codex;
 mod common;
+mod hub;
 #[cfg(target_os = "linux")]
 mod install;
 mod monitor;
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{self, BufRead, Read, Write},
+    path::Path,
     sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
 };
@@ -60,6 +62,43 @@ fn run() -> io::Result<()> {
         #[cfg(windows)]
         "sender-worker" => relay::worker(),
         "receiver-key" => relay::receiver_key(),
+        "hub-connect" => hub::connect(&env::args_os().skip(2).collect::<Vec<_>>()),
+        "hub-disconnect" => hub::disconnect(),
+        "hub-key" => match env::args().skip(2).collect::<Vec<_>>().as_slice() {
+            [] => hub::key(false),
+            [option] if option == "--runner" => hub::key(true),
+            _ => Err(io::Error::other(
+                "사용법: hub-key [--runner] < pairing.json",
+            )),
+        },
+        "hub-exchange" => {
+            let mut args = env::args();
+            let device = args.nth(2).unwrap_or_default();
+            let dir = args.next().unwrap_or_default();
+            publish(&hub::receive(&device, Path::new(&dir))?)
+        }
+        "hub-watch" => {
+            if hub::Client::load().and_then(|hub| hub.endpoint).is_none() {
+                return Err(io::Error::other("hub-connect로 허브를 먼저 설정해줘."));
+            }
+            let (tx, rx) = mpsc::channel();
+            monitor::watch(Arc::new(paths), tx, rx, |_| Ok(()))
+        }
+        "hub-sync" => {
+            let mut hub = hub::Client::load()
+                .ok_or_else(|| io::Error::other("hub-connect로 허브를 먼저 설정해줘."))?;
+            let stop = AtomicBool::new(false);
+            let mut claude = claude::Reader::default();
+            let (codex, codex_account) = codex::read_for_hub(&paths, &stop, TIMEOUT);
+            let state = json!({"claude":claude.read(&paths),"codex":codex});
+            let samples = hub::Samples::new(&state, claude.hub_account(), codex_account.as_deref());
+            let reply = hub
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.exchange(&samples, &stop));
+            hub.update(reply);
+            publish(&hub.present(&state, &samples))
+        }
         "receive" => relay::receive(&paths, &env::args().nth(2).unwrap_or_default()),
         "sender" => capture(&env::args().nth(2).unwrap_or_default(), |raw, at| {
             relay::enqueue(&paths, raw, at)
@@ -87,11 +126,11 @@ fn run() -> io::Result<()> {
         "install" | "start" | "uninstall" => install::run(&action),
         #[cfg(target_os = "linux")]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray install | start | uninstall | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key",
+            "사용법: ai-usage-tray install | start | uninstall | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-sync | hub-watch | hub-disconnect",
         )),
         #[cfg(windows)]
         _ => Err(io::Error::other(
-            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | --version]",
+            "사용법: ai-usage-tray-windows.exe [start | check-update | update | once | serve | capture | forward | sender-install SSH_HOST KEY | sender-uninstall | receiver-key | hub-connect SSH_HOST KEY | hub-key [--runner] | hub-sync | hub-watch | hub-disconnect | --version]",
         )),
     }
 }

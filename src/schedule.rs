@@ -175,6 +175,8 @@ impl<'a> Schedule<'a> {
 }
 pub struct Call {
     pub model: String,
+    pub hub_account: Option<String>,
+    permit: Permit,
     until: i64,
     config_file: PathBuf,
     config: Value,
@@ -184,7 +186,9 @@ impl Call {
         if now() >= self.until as f64 {
             return Some("expired");
         }
-        (read_optional(&self.config_file).ok().as_ref() != Some(&self.config)).then_some("changed")
+        (self.permit.account().as_ref() != Some(&self.hub_account)
+            || read_optional(&self.config_file).ok().as_ref() != Some(&self.config))
+        .then_some("changed")
     }
 }
 #[derive(Clone, Copy)]
@@ -283,6 +287,7 @@ fn tick(
     provider: Provider,
     paths: &Paths,
     cancel: &AtomicBool,
+    permit: &Permit,
     publish: &mut impl FnMut(Value),
     on_call: impl FnOnce(bool),
 ) -> io::Result<()> {
@@ -369,6 +374,9 @@ fn tick(
     {
         return Ok(());
     }
+    let Some(hub_account) = permit.account() else {
+        return Ok(());
+    };
     // Claim durably before starting the CLI. An interrupted attempt is never replayed.
     let first_marker = if ordinal == 1 {
         json!({"day":window.day.to_string(),"time":current})
@@ -388,6 +396,8 @@ fn tick(
     publish(json!({"status":"running","model":model_label,"last":last}));
     let call = Call {
         model: schedule.model.to_owned(),
+        hub_account,
+        permit: permit.clone(),
         until: window.until,
         config_file,
         config: config.clone(),
@@ -422,11 +432,26 @@ pub enum Update {
     WeeklyFinished(bool),
 }
 
+#[derive(Clone)]
+pub enum Permit {
+    Local,
+    Hub(Arc<RwLock<[Option<String>; 2]>>, usize),
+}
+impl Permit {
+    fn account(&self) -> Option<Option<String>> {
+        match self {
+            Self::Local => Some(None),
+            Self::Hub(accounts, index) => accounts.read().ok()?[*index].clone().map(Some),
+        }
+    }
+}
+
 pub fn watch(
     provider: Provider,
     paths: Arc<Paths>,
     cancel: Arc<AtomicBool>,
     calls: Arc<RwLock<()>>,
+    permit: Permit,
     updates: mpsc::Receiver<Value>,
     mut publish: impl FnMut(Update),
 ) {
@@ -444,31 +469,47 @@ pub fn watch(
             }
         };
         let mut scheduled = None;
-        if tick(provider, &paths, &cancel, &mut changed, |success| {
-            scheduled = Some(success);
-        })
-        .is_err()
-        {
-            changed(json!({"status":"error"}));
+        if permit.account().is_some() {
+            if tick(
+                provider,
+                &paths,
+                &cancel,
+                &permit,
+                &mut changed,
+                |success| {
+                    scheduled = Some(success);
+                },
+            )
+            .is_err()
+            {
+                changed(json!({"status":"error"}));
+            }
+        } else {
+            changed(json!({"status":"off"}));
         }
-        if let Some(reset) = reset.take() {
+        if let Some((observed_account, reset)) = reset.take()
+            && let Some(account) = permit.account()
+            && account == observed_account
+        {
             // If a regular call is also due, it wakes the new window by itself.
             let success = scheduled.unwrap_or_else(|| {
                 publish(Update::WeeklyRunning);
-                codex::weekly_wake(&paths, &cancel, reset)["status"] == "ok"
+                codex::weekly_wake(&paths, &cancel, reset, account)["status"] == "ok"
             });
             publish(Update::WeeklyFinished(success));
         }
         drop(call_guard);
         match updates.recv_timeout(Duration::from_secs(2)) {
             Ok(snapshot) if !cancel.load(std::sync::atomic::Ordering::Relaxed) => {
-                reset = match weekly::observe(&snapshot) {
-                    Ok(reset) => reset,
-                    Err(err) => {
-                        eprintln!("Codex 주간 초기화 기록을 처리할 수 없어: {err}");
-                        None
+                reset = permit.account().and_then(|account| {
+                    match weekly::observe(&snapshot, account.as_deref()) {
+                        Ok(reset) => reset.map(|reset| (account, reset)),
+                        Err(err) => {
+                            eprintln!("Codex 주간 초기화 기록을 처리할 수 없어: {err}");
+                            None
+                        }
                     }
-                };
+                });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             _ => break,

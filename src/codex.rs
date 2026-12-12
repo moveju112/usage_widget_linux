@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
     process::{ChildStdin, ChildStdout},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -40,7 +40,7 @@ struct Rpc {
 
 enum ModelCall {
     Scheduled(Call),
-    WeeklyWake(Reset, Option<String>),
+    WeeklyWake(Arc<Reset>, Option<String>),
 }
 
 fn hub_account(response: &Value) -> Option<String> {
@@ -202,9 +202,9 @@ impl Rpc {
             return Ok(empty("scheduled", "limited"));
         }
         if let ModelCall::WeeklyWake(reset, _) = call
-            && !reset.still_empty(&limits)
+            && let Err(reason) = reset.check(&limits)
         {
-            return Ok(empty("scheduled", "changed"));
+            return Ok(empty("scheduled", reason));
         }
         let requested = match call {
             ModelCall::Scheduled(call) => &call.model,
@@ -243,6 +243,9 @@ impl Rpc {
             && hub_account(&self.account(7)?).as_deref() != Some(expected)
         {
             return Ok(empty("scheduled", "changed"));
+        }
+        if let ModelCall::WeeklyWake(reset, _) = call {
+            reset.start_dispatch();
         }
         let sent_at = now().ceil() as i64;
         self.send(json!({"id":4,"method":"turn/start","params":{
@@ -319,7 +322,7 @@ pub fn scheduled(paths: &Paths, cancel: &AtomicBool, call: Call) -> Value {
 pub fn weekly_wake(
     paths: &Paths,
     cancel: &AtomicBool,
-    reset: Reset,
+    reset: Arc<Reset>,
     account: Option<String>,
 ) -> Value {
     send_model_call(paths, cancel, ModelCall::WeeklyWake(reset, account))

@@ -540,6 +540,13 @@ while IFS= read -r message; do
             if test "$SCENARIO" = limited; then used=100; fi
             reset=2200000000
             case "$SCENARIO" in weekly_*) read -r used reset < "$HOME/weekly-usage" || exit 2 ;; esac
+            if test "$id" = 5; then
+                case "$SCENARIO" in
+                    weekly_drift) reset=$((reset + 5)) ;;
+                    weekly_other) reset=$((reset + 604800)) ;;
+                    weekly_retry) if mkdir "$HOME/first-check" 2>/dev/null; then exit 3; fi ;;
+                esac
+            fi
             if test "$SCENARIO" = weekly_changed && test "$id" = 5; then used=8; fi
             echo "{\"id\":$id,\"result\":{\"rateLimits\":{\"secondary\":{\"usedPercent\":$used,\"windowDurationMins\":10080,\"resetsAt\":$reset}}}}" ;;
         *'"method":"model/list"'*)
@@ -738,6 +745,9 @@ fn json_record_status(path: &Path) -> Option<String> {
 #[test]
 fn codex_weekly_wake_claim_survives_concurrency_failure_and_restart() {
     for (scenario, expected_turns) in [
+        ("weekly_drift", 1),
+        ("weekly_other", 0),
+        ("weekly_retry", 1),
         ("weekly_success", 1),
         ("weekly_failure", 1),
         ("weekly_changed", 0),
@@ -825,6 +835,22 @@ fn codex_weekly_wake_claim_survives_concurrency_failure_and_restart() {
                 .count(),
             expected_turns
         );
+        let log: Value = serde_json::from_slice(
+            &fs::read(record.with_file_name("codex-weekly-wake-log.json")).unwrap(),
+        )
+        .unwrap();
+        let events = log["events"].as_array().unwrap();
+        let count = |kind: &str| events.iter().filter(|row| row["event"] == kind).count();
+        assert_eq!(count("dispatch"), expected_turns);
+        assert_eq!(count("retry"), usize::from(scenario == "weekly_retry"));
+        let last = events.last().unwrap();
+        match scenario {
+            "weekly_disabled" => assert_eq!(last["decision"], "disabled"),
+            "weekly_failure" => assert_eq!(last["status"], "error"),
+            "weekly_other" => assert_eq!(last["status"], "different_window"),
+            "weekly_changed" => assert_eq!(last["status"], "already_used"),
+            _ => assert_eq!(last["status"], "ok"),
+        }
     }
 }
 #[test]

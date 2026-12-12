@@ -236,3 +236,59 @@ fn windows_hub_pairing_and_exchange_share_the_common_protocol() {
             .exists()
     );
 }
+
+#[test]
+fn windows_weekly_wake_logs_drift_and_result() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let state = root.join("data/ai-usage-tray/state");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::write(
+        state.join("codex-weekly-wake.json"),
+        r#"{"percent":9,"resets":1}"#,
+    )
+    .unwrap();
+    let shim = r#"@echo off
+set /p initialize=
+echo {"id":1,"result":{}}
+if exist "%USERPROFILE%\checked" goto wake
+echo checked > "%USERPROFILE%\checked"
+echo {"id":2,"result":{"rateLimits":{"secondary":{"windowDurationMins":10080,"usedPercent":0,"resetsAt":2200000000}}}}
+goto done
+:wake
+echo {"id":2,"result":{"account":{"type":"chatgpt"}}}
+echo {"id":5,"result":{"rateLimits":{"secondary":{"windowDurationMins":10080,"usedPercent":0,"resetsAt":2200000005}}}}
+echo {"id":6,"result":{"data":[{"model":"gpt-5.10-luna"}]}}
+echo {"id":3,"result":{"thread":{"id":"thread"},"model":"gpt-5.10-luna","modelProvider":"openai"}}
+echo {"id":4,"result":{"turn":{"id":"turn"}}}
+echo {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}
+:done
+"%SystemRoot%\System32\find.exe" /v "ai-usage-fixture" >nul
+"#;
+    fs::write(root.join("bin/codex.cmd"), shim.replace('\n', "\r\n")).unwrap();
+    let mut child = tray(root, "serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let log = loop {
+        let data: Value = fs::read(state.join("codex-weekly-wake-log.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if data["events"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["event"] == "result"))
+            || std::time::Instant::now() >= deadline
+        {
+            break data;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(log["events"][2]["event"], "dispatch", "{log}");
+    assert_eq!(log["events"][3]["status"], "ok", "{log}");
+}

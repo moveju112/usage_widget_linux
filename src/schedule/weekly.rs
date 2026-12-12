@@ -1,26 +1,81 @@
 use super::{read_optional, record, state_dir};
-use crate::common::now;
+use crate::common::{now, open_lock_file};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::{env, process::Command};
-use std::{fs, io};
+use std::{
+    fs, io,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub const RECORD: &str = "codex-weekly-wake.json";
 const MAX_AGE: f64 = 15.0 * 60.0;
 
+pub const LOG: &str = "codex-weekly-wake-log.json";
+const RETENTION: f64 = 7.0 * 86400.0;
+
+fn update_log(path: &Path, at: f64, event: Option<Value>) -> io::Result<()> {
+    if event.is_none() && !path.try_exists()? {
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().unwrap())?;
+    let lock = open_lock_file(&path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut data = read_optional(path)?;
+    if !data["events"].is_array() {
+        data = json!({"events":[]});
+    }
+    let events = data["events"].as_array_mut().unwrap();
+    let count = events.len();
+    events.retain(|row| row["time"].as_f64().is_some_and(|t| t > at - RETENTION));
+    if let Some(mut row) = event {
+        row["time"] = at.into();
+        events.push(row);
+    } else if events.len() == count {
+        return Ok(());
+    }
+    record(path, &data)
+}
+
+pub fn log(event: Option<Value>) {
+    if let Err(err) = update_log(&state_dir().join(LOG), now(), event) {
+        eprintln!("Codex 주간 초기화 로그 기록 실패: {}", err.kind());
+    }
+}
+
 pub struct Reset {
+    dispatching: AtomicBool,
     observed: f64,
     resets: Option<f64>,
 }
 
 impl Reset {
-    pub fn still_empty(&self, windows: &[Value]) -> bool {
-        weekly_window(windows).is_some_and(|window| {
-            window["percent"].as_f64() == Some(0.0)
-                && self
-                    .resets
-                    .is_none_or(|at| window["resets"].as_f64() == Some(at))
-        })
+    pub fn check(&self, windows: &[Value]) -> Result<(), &'static str> {
+        let window = weekly_window(windows).ok_or("missing_window")?;
+        log(Some(
+            json!({"event":"recheck","resets":window["resets"].as_f64(),"percent":window["percent"].as_f64()}),
+        ));
+        if window["percent"].as_f64() != Some(0.0) {
+            return Err("already_used");
+        }
+        // An unused window can slide between the observation and the live check.
+        if let Some(at) = self.resets {
+            let current = window["resets"].as_f64().ok_or("missing_reset")?;
+            if (at - current).abs() > MAX_AGE {
+                return Err("different_window");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start_dispatch(&self) {
+        self.dispatching.store(true, Ordering::Relaxed);
+        log(Some(json!({"event":"dispatch","observed":self.observed})));
+    }
+
+    pub fn can_retry(&self) -> bool {
+        !self.dispatching.load(Ordering::Relaxed) && self.skipped().is_none()
     }
 
     pub fn skipped(&self) -> Option<&'static str> {
@@ -98,11 +153,7 @@ pub fn observe(snapshot: &Value, account: Option<&str>) -> io::Result<Option<Res
     let dir = state_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join(RECORD);
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .truncate(false)
-        .create(true)
-        .open(path.with_extension("lock"))?;
+    let lock = open_lock_file(&path.with_extension("lock"))?;
     match lock.try_lock() {
         Ok(()) => (),
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
@@ -142,12 +193,45 @@ pub fn observe(snapshot: &Value, account: Option<&str>) -> io::Result<Option<Res
             (None, Some(at)) => format!("window:{at}"),
             (None, None) => format!("zero:{observed}"),
         };
-        if (due || advanced) && previous["handled"] != event && enabled()? {
+        let decision = if !due && !advanced {
+            "too_early"
+        } else if previous["handled"] == event {
+            "duplicate"
+        } else if !enabled()? {
+            "disabled"
+        } else {
             next["handled"] = event.into();
-            pending = Some(Reset { observed, resets });
-        }
+            pending = Some(Reset {
+                observed,
+                resets,
+                dispatching: AtomicBool::new(false),
+            });
+            "pending"
+        };
+        log(Some(
+            json!({"event":"reset","observed":observed,"previous":previous_reset,
+            "resets":resets,"decision":decision}),
+        ));
     }
     // Save the claim before dispatch so failures and restarts cannot replay it.
     record(&path, &next)?;
     Ok(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_log_expires_without_new_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG);
+        update_log(&path, 100., Some(json!({"event":"reset"}))).unwrap();
+        update_log(&path, 101., Some(json!({"event":"dispatch"}))).unwrap();
+        update_log(&path, 100. + RETENTION, None).unwrap();
+        assert_eq!(
+            read_optional(&path).unwrap()["events"],
+            json!([{"event":"dispatch","time":101.0}])
+        );
+    }
 }

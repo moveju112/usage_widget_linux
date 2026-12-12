@@ -577,9 +577,14 @@ fn uninstall(dest: &Path, mut config: Settings) -> io::Result<()> {
         remove_file(&record)?;
         remove_file(&record.with_extension("lock"))?;
     }
-    let weekly = state.join(crate::schedule::weekly::RECORD);
-    remove_file(&weekly)?;
-    remove_file(&weekly.with_extension("lock"))?;
+    for file in [
+        crate::schedule::weekly::RECORD,
+        crate::schedule::weekly::LOG,
+    ] {
+        let weekly = state.join(file);
+        remove_file(&weekly)?;
+        remove_file(&weekly.with_extension("lock"))?;
+    }
     let _ = fs::remove_dir(config);
     let _ = fs::remove_dir(state);
     println!("제거 완료");

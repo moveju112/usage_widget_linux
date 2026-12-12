@@ -457,10 +457,15 @@ pub fn watch(
 ) {
     let mut previous = Value::Null;
     let mut reset = None;
+    let mut cleanup = std::time::Instant::now();
     loop {
         let Ok(call_guard) = calls.read() else { break };
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if matches!(provider, Provider::Codex) && std::time::Instant::now() >= cleanup {
+            weekly::log(None);
+            cleanup = std::time::Instant::now() + Duration::from_secs(120);
         }
         let mut changed = |value: Value| {
             if value != previous {
@@ -487,16 +492,36 @@ pub fn watch(
         } else {
             changed(json!({"status":"off"}));
         }
-        if let Some((observed_account, reset)) = reset.take()
-            && let Some(account) = permit.account()
-            && account == observed_account
-        {
-            // If a regular call is also due, it wakes the new window by itself.
-            let success = scheduled.unwrap_or_else(|| {
-                publish(Update::WeeklyRunning);
-                codex::weekly_wake(&paths, &cancel, reset, account)["status"] == "ok"
-            });
-            publish(Update::WeeklyFinished(success));
+        if let Some((observed_account, reset)) = reset.take() {
+            let status = match permit.account() {
+                Some(account) if account == observed_account => match scheduled {
+                    Some(true) => json!("scheduled_ok"),
+                    Some(false) => json!("scheduled_failed"),
+                    None => {
+                        publish(Update::WeeklyRunning);
+                        let reset = Arc::<weekly::Reset>::new(reset);
+                        let attempt = || {
+                            codex::weekly_wake(&paths, &cancel, reset.clone(), account.clone())["status"].take()
+                        };
+                        let status = attempt();
+                        if matches!(status.as_str(), Some("error" | "timeout"))
+                            && !cancel.load(Ordering::Relaxed)
+                            && permit.account() == Some(account.clone())
+                            && reset.can_retry()
+                        {
+                            weekly::log(Some(json!({"event":"retry","status":status})));
+                            attempt()
+                        } else {
+                            status
+                        }
+                    }
+                },
+                _ => json!("permission_changed"),
+            };
+            weekly::log(Some(json!({"event":"result","status":status})));
+            publish(Update::WeeklyFinished(
+                status == "ok" || status == "scheduled_ok",
+            ));
         }
         drop(call_guard);
         match updates.recv_timeout(Duration::from_secs(2)) {
@@ -505,6 +530,7 @@ pub fn watch(
                     match weekly::observe(&snapshot, account.as_deref()) {
                         Ok(reset) => reset.map(|reset| (account, reset)),
                         Err(err) => {
+                            weekly::log(Some(json!({"event":"observation_error"})));
                             eprintln!("Codex 주간 초기화 기록을 처리할 수 없어: {err}");
                             None
                         }
